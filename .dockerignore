@@ -1,0 +1,10 @@
+**
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!vendor/
+!vendor/scip-dotnet/
+!vendor/scip-dotnet/**
+!vendor/roslyn-msbuild/
+!vendor/roslyn-msbuild/**
