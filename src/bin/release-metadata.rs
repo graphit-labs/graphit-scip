@@ -1,23 +1,22 @@
-use graphit_scip_tools::release::{self, Error, MAX_OUTPUT_BYTES};
+//! Print release metadata for `RELEASE_TAG` and append it to `GITHUB_OUTPUT` when set.
+use graphit_scip_tools::release;
 use std::{io::Write, path::Path};
 
-fn run() -> Result<(), Error> {
-    if std::env::args_os().len() != 1 {
-        return Err(Error::Tag);
-    }
-    let tag = std::env::var("RELEASE_TAG").map_err(|_| Error::Tag)?;
-    let images = Path::new("images");
-    let metadata = release::prepare(&tag, images)?;
-    let json = metadata.json(MAX_OUTPUT_BYTES)?;
+fn run() -> Result<(), String> {
+    let tag = std::env::var("RELEASE_TAG").map_err(|_| "RELEASE_TAG is required")?;
+    let metadata = release::prepare(&tag, Path::new("images")).map_err(|e| e.to_string())?;
     if let Some(output) = std::env::var_os("GITHUB_OUTPUT") {
-        metadata.append(images, Path::new(&output))?;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(output)
+            .and_then(|mut file| file.write_all(metadata.github_output().as_bytes()))
+            .map_err(|e| format!("write GITHUB_OUTPUT: {e}"))?;
     }
-    let mut stdout = std::io::stdout().lock();
-    stdout
-        .write_all(&json)
-        .and_then(|_| stdout.write_all(b"\n"))
-        .map_err(|_| Error::Io)
+    println!("{}", metadata.json());
+    Ok(())
 }
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("Graphit: {error}");
