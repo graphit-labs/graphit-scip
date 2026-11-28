@@ -1,0 +1,65 @@
+# How each image indexes a project
+
+`graphit-scip-run` runs inside the image, in `/workspace`, as the unprivileged
+user. It removes any old `/output/index.scip`, runs the steps below for
+`GRAPHIT_SCIP_FAMILY`, checks that the indexer wrote a nonempty index, and
+fills in the index's position encoding. Dependency caches live under `/cache`,
+so a second run of the same project is much faster.
+
+The whole run shares one deadline (`GRAPHIT_SCIP_TIMEOUT_MS`). Each tool runs in
+its own process group (a Job Object on Windows); on deadline, cancellation or
+exit, the whole group is killed, so no build server or language server outlives
+the run.
+
+| Family | Steps | Caches under `/cache` |
+| --- | --- | --- |
+| Go | `scip-go index` | `go`, `go-build` |
+| TypeScript | With `tsconfig.json`: `scip-typescript index`, adding `--pnpm-workspaces` or `--yarn-workspaces` when the lockfile is present. Without one: index every JS/TS file through a generated `graphit-tsconfig.json` in `/cache` (a file already there is used as is). | `npm`, `corepack` |
+| Python | Create a venv once, `pip install -r requirements.txt` when present, then `scip-python index`. The version comes from `[project]` or `[tool.poetry]` in `pyproject.toml`, else `0.0.0`. | `venv`, `pip`, `npm` |
+| Java | `scip-java index` (Maven or Gradle) | `maven`, `gradle`, `java-target` |
+| Clang | Use `compile_commands.json`, else `build/compile_commands.json`, else configure CMake into `/cache/cmake-build`. With `GRAPHIT_SCIP_HOST_ROOT`, translate the database first (below). Then `scip-clang`. | `cmake-build` |
+| .NET | Find `.sln`, `.slnx`, `.csproj` and `.vbproj` files (skipping hidden, `bin`, `obj`, `node_modules` and `target` directories). Projects listed by a solution are reached through it. Restore each input, then one `scip-dotnet index` over all of them. | `dotnet`, `nuget` |
+| Rust | `rust-analyzer scip .` | `cargo`, `target` |
+| Ruby | A cache-owned Gemfile adds scip-ruby 0.4.8 to the project's own Gemfile; `bundle install`; gem name and version come from the first gemspec. Then `bundle exec scip-ruby` (on the whole directory unless `sorbet/config` exists). | `bundle`, `bundle-config` |
+| Dart | Activate scip_dart 1.6.2 once, then run it. | `pub` |
+| PHP | Requires `composer.json` and `composer.lock`; runs the scip-php indexer API directly. | `composer`, `composer-cache` |
+
+## Position encoding
+
+SCIP ranges count characters in a unit given by `Document.position_encoding`.
+Several indexers leave it unspecified, so the dispatcher fills it in from what
+each pinned indexer actually emits. Coordinates are never converted and an
+explicit encoding is kept as is.
+
+| Indexer | Unspecified encoding means |
+| --- | --- |
+| scip-go, scip-clang, scip-php, scip-ruby | UTF-8 code units |
+| scip-typescript, scip-python, scip-java, scip-dotnet, scip_dart | UTF-16 code units |
+| rust-analyzer | not assumed (it states its encoding; an unspecified one is rejected) |
+
+scip-ruby's UTF-8 columns were confirmed against the 0.4.8 x86_64-linux gem with
+non-ASCII text before a definition and a reference;
+`tests/fixtures/dispatch/ruby-unicode.scip` keeps that output as a test. The
+rewrite streams one message at a time, so large indexes are not held in memory.
+Unknown top-level index fields are dropped.
+
+## Clang compilation databases from the host
+
+A `compile_commands.json` generated on the host holds host paths. With
+`GRAPHIT_SCIP_HOST_ROOT` set to the project's host path, the dispatcher runs
+`graphit-filter-clang-compdb`, which writes `/cache/graphit-compile-commands.json`
+with paths under the root rewritten to `/workspace`, in `directory`, `file`,
+`arguments` and `command`. POSIX, drive-letter and UNC roots are supported;
+Windows roots match case-insensitively and accept either separator.
+
+If `/cache/graphit-allowed-files.json` exists (a JSON array of
+workspace-relative paths), only entries whose source file is listed are kept.
+On Windows hosts the listed spelling wins: the entry's file, directory and
+source references in the command are respelled to it, using full Unicode case
+folding (`STRASSE.cpp` matches `Straße.cpp`). Entries whose source is outside
+the root are kept and counted on stderr.
+
+```sh
+GRAPHIT_SCIP_HOST_ROOT=/home/me/project \
+  filter-clang-compdb compile_commands.json out.json [--allowlist allowed.json]
+```
