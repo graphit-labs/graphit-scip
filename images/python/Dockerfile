@@ -2,7 +2,10 @@ FROM rust:1.98.0-slim-bookworm AS graphit-tools
 WORKDIR /tools
 COPY Cargo.toml Cargo.lock ./
 COPY src src
-RUN cargo build --locked --release --bin scip-run --bin scip-entrypoint
+RUN cargo build --locked --release --bin scip-entrypoint --bin scip-run --bin filter-clang-compdb \
+    && install -D target/release/scip-entrypoint /out/graphit-scip-index \
+    && install -D target/release/scip-run /out/graphit-scip-run \
+    && install -D target/release/filter-clang-compdb /out/graphit-filter-clang-compdb
 
 FROM node:24-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends util-linux ca-certificates curl git python3 python3-pip python3-venv && rm -rf /var/lib/apt/lists/*
@@ -11,7 +14,5 @@ RUN curl -fsSL https://registry.npmjs.org/@sourcegraph/scip-python/-/scip-python
     && npm install -g /tmp/scip-python.tgz \
     && rm /tmp/scip-python.tgz
 ENV GRAPHIT_SCIP_FAMILY=python
-COPY --from=graphit-tools /tools/target/release/scip-entrypoint /usr/local/bin/graphit-scip-index
-COPY --from=graphit-tools /tools/target/release/scip-run /usr/local/bin/graphit-scip-run
-RUN chmod +x /usr/local/bin/graphit-scip-index /usr/local/bin/graphit-scip-run
+COPY --from=graphit-tools /out/ /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/graphit-scip-index"]
