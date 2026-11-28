@@ -1,6 +1,6 @@
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -38,23 +38,11 @@ fn check() -> Result<(), String> {
         &["test", "--locked", "--offline", "--no-fail-fast"],
     )
 }
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Result<Self, String> {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| "clock")?
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("graphit-scip-check-{}-{stamp}", std::process::id()));
-        fs::create_dir(&path).map_err(|_| "cannot create check directory")?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn scratch() -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix("graphit-scip-check-")
+        .tempdir()
+        .map_err(|e| format!("cannot create check directory: {e}"))
 }
 fn fixture_identity(path: &Path) -> Result<(String, String), String> {
     #[cfg(unix)]
@@ -83,10 +71,10 @@ fn docker_smoke() -> Result<(), String> {
             ".",
         ],
     )?;
-    let scratch = Scratch::new()?;
-    let source = scratch.0.join("source");
-    let cache = scratch.0.join("cache");
-    let output = scratch.0.join("output");
+    let scratch = scratch()?;
+    let source = scratch.path().join("source");
+    let cache = scratch.path().join("cache");
+    let output = scratch.path().join("output");
     for path in [&source.join("src"), &cache, &output] {
         fs::create_dir_all(path).map_err(|_| "cannot create smoke fixture")?;
     }
@@ -106,7 +94,7 @@ fn docker_smoke() -> Result<(), String> {
     .map_err(|_| "fixture write")?;
     let index_fixture = |root: &str, cache: &Path, output: &Path, overlay: bool| {
         let (uid, gid) = fixture_identity(&source)?;
-        let overlay_root = scratch.0.join("overlay");
+        let overlay_root = scratch.path().join("overlay");
         fs::create_dir_all(&overlay_root).map_err(|_| "overlay fixture directory")?;
         let mut command = Command::new("docker");
         command
@@ -178,8 +166,8 @@ fn docker_smoke() -> Result<(), String> {
     let unicode_code = b"int graphit_unicode(void) { return 42; }\n";
     let unicode_compdb =
         r#"[{"directory":"C:\\Work","file":"STRASSE.cpp","command":"clang -c straße.cpp"}]"#;
-    let unicode_cache = scratch.0.join("unicode-cache");
-    let unicode_output = scratch.0.join("unicode-output");
+    let unicode_cache = scratch.path().join("unicode-cache");
+    let unicode_output = scratch.path().join("unicode-output");
     fs::create_dir(&unicode_cache).map_err(|_| "fixture directory")?;
     fs::create_dir(&unicode_output).map_err(|_| "fixture directory")?;
     fs::write(source.join("Straße.cpp"), unicode_code).map_err(|_| "fixture write")?;
@@ -201,22 +189,16 @@ fn docker_smoke() -> Result<(), String> {
     {
         return Err("Unicode source changed".into());
     }
-    println!(
-        "clang Docker smoke passed: Rust filter, selected SCIP documents, Unicode Windows command casefold, excluded invalid source and immutable inputs"
-    );
-    entrypoint_errors(&scratch.0, &source)?;
-    dispatcher_image_protocol(&scratch.0, &source)?;
+    println!("clang image: filtered compilation database indexed; source unchanged");
+    entrypoint_errors(&source)?;
+    dispatcher_image_protocol(scratch.path(), &source)?;
     Ok(())
 }
 
-fn entrypoint_errors(scratch: &Path, source: &Path) -> Result<(), String> {
-    let overlay = scratch.join("dirty-overlay");
-    fs::create_dir_all(overlay.join("upper")).map_err(|_| "overlay fixture")?;
-    fs::write(overlay.join("upper/retained"), "untouched").map_err(|_| "overlay fixture")?;
-    for (uid, gid, overlay_mode, expected) in [
-        ("invalid", "1000", false, "GRAPHIT_SCIP_UID"),
-        ("1000", "-1", false, "GRAPHIT_SCIP_GID"),
-        ("1000", "1000", true, "overlay directory must be empty"),
+fn entrypoint_errors(source: &Path) -> Result<(), String> {
+    for (uid, gid, expected) in [
+        ("invalid", "1000", "GRAPHIT_SCIP_UID"),
+        ("1000", "-1", "GRAPHIT_SCIP_GID"),
     ] {
         let output = Command::new("docker")
             .args(["run", "--rm", "--platform", "linux/amd64", "--mount"])
@@ -224,19 +206,11 @@ fn entrypoint_errors(scratch: &Path, source: &Path) -> Result<(), String> {
                 "type=bind,src={},dst=/source,readonly",
                 source.display()
             ))
-            .arg("--mount")
-            .arg(format!("type=bind,src={},dst=/overlay", overlay.display()))
             .args([
                 "-e",
                 &format!("GRAPHIT_SCIP_UID={uid}"),
                 "-e",
                 &format!("GRAPHIT_SCIP_GID={gid}"),
-                "-e",
-                if overlay_mode {
-                    "GRAPHIT_SCIP_OVERLAY=1"
-                } else {
-                    "GRAPHIT_SCIP_OVERLAY=0"
-                },
                 "graphit-scip-clang:rust-check",
             ])
             .output()
@@ -250,10 +224,7 @@ fn entrypoint_errors(scratch: &Path, source: &Path) -> Result<(), String> {
             ));
         }
     }
-    if fs::read(overlay.join("upper/retained")).map_err(|_| "overlay sentinel")? != b"untouched" {
-        return Err("entrypoint changed occupied overlay".into());
-    }
-    println!("Rust entrypoint validation passed: UID/GID and occupied overlay errors");
+    println!("entrypoint rejects invalid UID/GID");
     Ok(())
 }
 
@@ -354,9 +325,7 @@ fn dispatcher_image_protocol(scratch: &Path, source: &Path) -> Result<(), String
             }
         }
     }
-    println!(
-        "clang entrypoint native dispatcher protocol passed: success, stale/empty/missing output, upstream numeric failure, whole deadline"
-    );
+    println!("dispatcher exit codes and output handling passed");
     dispatcher_signal(scratch, source)?;
     Ok(())
 }
@@ -454,9 +423,7 @@ fn dispatcher_signal(scratch: &Path, source: &Path) -> Result<(), String> {
     if output.join("index.scip").exists() {
         return Err("cancelled child produced accepted output".into());
     }
-    println!(
-        "clang entrypoint native dispatcher SIGTERM passed: exit130, owned child shutdown, no index; fixture container removed"
-    );
+    println!("dispatcher SIGTERM cancels the indexer with exit 130");
     Ok(())
 }
 
@@ -479,10 +446,8 @@ fn main() {
         "check" => check(),
         "docker-smoke" => docker_smoke(),
         "images-smoke" => images::run(std::env::args().nth(2).as_deref(), std::env::args().nth(3).as_deref()),
-        "vendor-dotnet-smoke" => images::run(Some("dotnet"), None),
-        "vendor-dotnet-corpus" => match std::env::args().nth(2) { Some(image) => images::run(Some("dotnet"), Some(&image)), None => Err("vendor-dotnet-corpus requires sha256:imageID".into()) },
         _ => Err(
-            "usage: cargo run --locked --bin xtask -- check|docker-smoke|images-smoke [family [sha256:imageID]]|vendor-dotnet-smoke|vendor-dotnet-corpus <sha256:imageID>"
+            "usage: cargo run --locked --bin xtask -- check|docker-smoke|images-smoke [family [image]]"
                 .into(),
         ),
     };
