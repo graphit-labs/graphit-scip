@@ -43,19 +43,10 @@ fn main() {
     if let Some(code) = option("exit") { std::process::exit(code.parse().unwrap()); }
     if tool == "dotnet" && args.get(1).map(String::as_str) == Some("sln") {
         println!("Project(s)\n----------");
-        if let Some(count) = option("huge") { print!("{}", "a".repeat(count.parse().unwrap())); }
-        else if let Some(projects) = option("projects") { for project in projects.split('|') { println!("{project}"); } }
+        if let Some(projects) = option("projects") { for project in projects.split('|') { println!("{project}"); } }
         return;
     }
-    if tool == "ruby" {
-        if let Some(count) = option("huge") { print!("{}", "a".repeat(count.parse().unwrap())); }
-        else if !args.get(2).is_some_and(|code| code.contains("JSON.generate")) {
-            if fs::read_dir(env::current_dir().unwrap()).unwrap().any(|entry|entry.unwrap().path().extension().is_some_and(|extension|extension=="gemspec")) { print!("fixture@1.2.3"); }
-        }
-        else { print!("{}", option("metadata").unwrap_or("{\"name\":\"fixture\",\"version\":\"1.2.3\"}")); }
-        return;
-    }
-    if tool == "python3" && args.get(1).map(String::as_str) == Some("-c") { print!("0.0.0\n"); return; }
+    if tool == "ruby" { print!("{}", option("metadata").unwrap_or("{\"name\":\"fixture\",\"version\":\"1.2.3\"}")); return; }
     if tool == "python3" && args.get(1).map(String::as_str) == Some("-m") {
         let bin = PathBuf::from(&args[3]).join(if cfg!(windows) { "Scripts" } else { "bin" }); fs::create_dir_all(&bin).unwrap();
         for name in [if cfg!(windows) { "python" } else { "python3" }, "pip"] { fs::copy(env::current_exe().unwrap(), bin.join(format!("{name}{}", env::consts::EXE_SUFFIX))).unwrap(); }

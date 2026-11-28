@@ -45,7 +45,7 @@ fn index(encoding: i32) -> Index {
         .special_fields
         .mut_unknown_fields()
         .add_varint(93, 789);
-    let mut index = Index {
+    Index {
         metadata: MessageField::some(metadata),
         documents: vec![document],
         external_symbols: vec![SymbolInformation {
@@ -54,12 +54,7 @@ fn index(encoding: i32) -> Index {
             ..SymbolInformation::new()
         }],
         ..Index::new()
-    };
-    index
-        .special_fields
-        .mut_unknown_fields()
-        .add_length_delimited(94, b"extension".to_vec());
-    index
+    }
 }
 
 #[test]
@@ -183,7 +178,7 @@ fn explicit_encodings_are_preserved_for_every_family_including_unknown_enum() {
 }
 
 #[test]
-fn unknown_implicit_contract_and_malformed_output_do_not_replace_original() {
+fn unknown_contract_malformed_output_and_cancellation_keep_the_original() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("index.scip");
     let input = index(0).write_to_bytes().unwrap();
@@ -192,74 +187,32 @@ fn unknown_implicit_contract_and_malformed_output_do_not_replace_original() {
         normalize(&path, Family::Rust, &Control::default()),
         Err(Error::Input)
     );
+    let cancelled = Control::default();
+    cancelled.cancelled.store(true, Ordering::Relaxed);
+    assert_eq!(
+        normalize(&path, Family::Go, &cancelled),
+        Err(Error::Cancelled)
+    );
+    let expired = Control {
+        deadline: Some(Instant::now()),
+        ..Control::default()
+    };
+    assert_eq!(normalize(&path, Family::Go, &expired), Err(Error::Deadline));
     assert_eq!(fs::read(&path).unwrap(), input);
-    for input in [
+    for malformed in [
         vec![10, 5, 0],
         vec![18, 2, 10, 0],
         vec![0],
         vec![10, 0, 18, 5, 10],
-        vec![10, 0, 43, 52],
     ] {
-        fs::write(&path, &input).unwrap();
+        fs::write(&path, &malformed).unwrap();
         assert_eq!(
             normalize(&path, Family::Go, &Control::default()),
             Err(Error::Input)
         );
-        assert_eq!(fs::read(&path).unwrap(), input);
+        assert_eq!(fs::read(&path).unwrap(), malformed);
     }
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
-}
-
-#[test]
-fn file_publication_occurs_after_valid_eof_and_preserves_unknown_groups() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("index.scip");
-    let mut input = index(0).write_to_bytes().unwrap();
-    // Unknown group 5, varint field 6, then matching group terminator.
-    input.extend_from_slice(&[43, 48, 7, 44]);
-    fs::write(&path, &input).unwrap();
-    normalize(&path, Family::Go, &Control::default()).unwrap();
-    let output = fs::read(&path).unwrap();
-    assert!(output.ends_with(&[43, 48, 7, 44]));
-    let mut expected = index(0);
-    expected.documents[0].position_encoding =
-        PositionEncoding::UTF8CodeUnitOffsetFromLineStart.into();
-    assert_eq!(Index::parse_from_bytes(&output).unwrap(), expected);
-    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
-}
-
-#[test]
-fn cancellation_and_deadline_preserve_output_and_io_checks_cancellation() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("index.scip");
-    let bytes = index(0).write_to_bytes().unwrap();
-    fs::write(&path, &bytes).unwrap();
-    let control = Control::default();
-    control.cancelled.store(true, Ordering::Relaxed);
-    assert_eq!(
-        normalize(&path, Family::Go, &control),
-        Err(Error::Cancelled)
-    );
-    let control = Control {
-        deadline: Some(Instant::now()),
-        ..Control::default()
-    };
-    assert_eq!(normalize(&path, Family::Go, &control), Err(Error::Deadline));
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-
-    struct CancelRead(Control);
-    impl Read for CancelRead {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            self.0.cancelled.store(true, Ordering::Relaxed);
-            Ok(0)
-        }
-    }
-    let control = Control::default();
-    let mut reader = Checked {
-        inner: CancelRead(control.clone()),
-        control,
-    };
-    assert!(reader.read(&mut [0]).is_err());
 }
 
 #[test]

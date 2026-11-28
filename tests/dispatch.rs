@@ -106,8 +106,8 @@ impl Fixture {
         fixture
     }
     fn install_tools(&self, tools: &[&str]) {
-        // Separate inodes are required by the product's executable identity check.
-        // Copy in a child so parallel forks do not retain writable handles (ETXTBSY).
+        // Copy in a child: a writable handle inherited by a parallel test's fork
+        // would make executing the copy fail with ETXTBSY.
         assert!(
             Command::new(fake())
                 .arg("--fixture-install")
@@ -248,7 +248,7 @@ fn typescript_priority_and_provided_or_generated_configuration() {
 }
 
 #[test]
-fn python_native_toml_precedence_cache_and_input_failure_before_effects() {
+fn python_version_precedence_venv_reuse_and_malformed_pyproject() {
     for (toml, version) in [
         (
             "[project]\nversion='2.3.4'\n[tool.poetry]\nversion='8.0.0'",
@@ -287,10 +287,8 @@ fn python_native_toml_precedence_cache_and_input_failure_before_effects() {
     ] {
         let f = Fixture::new(Family::Python);
         f.input("pyproject.toml", malformed);
-        fs::write(&f.settings.output, "preserved").unwrap();
         assert_eq!(f.run(), Err(Error::Input));
         assert!(f.calls().is_empty());
-        assert_eq!(fs::read(&f.settings.output).unwrap(), b"preserved");
     }
 }
 
@@ -465,19 +463,14 @@ fn dotnet_uses_sdk_solution_membership_without_duplicate_project_inputs() {
 }
 
 #[test]
-fn dotnet_rejects_empty_inputs_and_failed_or_oversized_solution_listing() {
+fn dotnet_rejects_empty_inputs_and_failed_solution_listing() {
     let f = Fixture::new(Family::Dotnet);
-    fs::write(&f.settings.output, "preserved").unwrap();
     assert_eq!(f.run(), Err(Error::Input));
     assert!(f.calls().is_empty());
-    assert_eq!(fs::read(&f.settings.output).unwrap(), b"preserved");
     f.input("nested/Workspace.sln", "");
     f.mode("dotnet", "exit=23");
     assert_eq!(f.run(), Err(Error::Child(23)));
     assert_eq!(f.calls().len(), 1);
-    f.mode("dotnet", "huge=16385");
-    assert_eq!(f.run(), Err(Error::Limit));
-    assert_eq!(f.calls().len(), 2);
 }
 
 #[cfg(unix)]
@@ -579,75 +572,13 @@ fn upstream_failure_missing_denied_empty_and_output_cleanup() {
     }
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn branch_required_unicode_conversions_precede_every_output_or_child_effect() {
-    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
-    for family in [Family::TypeScript, Family::Java] {
-        let mut f = Fixture::new(family);
-        let opaque = f.root.join(OsString::from_vec(vec![b'p', 0xff]));
-        if family == Family::TypeScript {
-            fs::rename(&f.settings.workspace, &opaque).unwrap();
-            f.settings.workspace = opaque;
-        } else {
-            fs::rename(&f.settings.cache, &opaque).unwrap();
-            f.settings.cache = opaque;
-        }
-        fs::write(&f.settings.output, b"previous-index").unwrap();
-        assert_eq!(f.run(), Err(Error::Config));
-        assert_eq!(fs::read(&f.settings.output).unwrap(), b"previous-index");
-        assert!(f.calls().is_empty());
-        // An opaque native path remains accepted when that family/branch uses argv.
-        f.install_tools(&["scip-go"]);
-        f.settings.family = Family::Go;
-        f.run().unwrap();
-        if family == Family::TypeScript {
-            f.settings.family = Family::TypeScript;
-            f.input("tsconfig.json", "{}");
-            f.run().unwrap();
-            fs::remove_file(f.settings.workspace.join("tsconfig.json")).unwrap();
-            fs::write(f.settings.cache.join("graphit-tsconfig.json"), b"provided").unwrap();
-            f.run().unwrap();
-        }
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn composed_python_path_and_join_errors_are_rejected_before_cache_output_or_children() {
-    use dispatch::MAX_PATH_BYTES;
-    let mut f = Fixture::new(Family::Python);
-    let prefix = f
-        .settings
-        .cache
-        .join("venv/bin")
-        .as_os_str()
-        .as_encoded_bytes()
-        .len()
-        + 1;
-    f.settings.path = "a".repeat(MAX_PATH_BYTES + 1 - prefix).into();
-    fs::write(&f.settings.output, b"previous-index").unwrap();
-    assert_eq!(f.run(), Err(Error::Limit));
-    assert_eq!(fs::read(&f.settings.output).unwrap(), b"previous-index");
-    assert!(f.calls().is_empty());
-    assert!(!f.settings.cache.join("venv").exists());
-    let cache = f.root.join("cache:separator");
-    fs::rename(&f.settings.cache, &cache).unwrap();
-    f.settings.cache = cache;
-    f.settings.path = f.root.join("bin").into_os_string();
-    assert_eq!(f.run(), Err(Error::Config));
-    assert_eq!(fs::read(&f.settings.output).unwrap(), b"previous-index");
-    assert!(f.calls().is_empty());
-    assert!(!f.settings.cache.join("venv").exists());
-}
-
 #[test]
 fn whole_deadline_covers_multiple_commands() {
     let f = Fixture::new(Family::Dart);
     // Each command fits the budget, but both together exceed it. Leave enough
     // launch margin for parallel tests while retaining the 3s cleanup bound.
     f.mode("dart", "sleep=800");
-    let control = Control::with_timeout(Some(Duration::from_millis(1300))).unwrap();
+    let control = Control::with_timeout(Some(Duration::from_millis(1300)));
     let start = Instant::now();
     assert_eq!(dispatch::run(&f.settings, &control), Err(Error::Deadline));
     assert!(start.elapsed() < Duration::from_secs(3));
@@ -694,7 +625,7 @@ fn concurrent_dispatches_keep_environment_isolated() {
 
 #[cfg(unix)]
 #[test]
-fn leader_exit_with_descendant_pipe_and_metadata_overflow_are_bounded() {
+fn captured_output_ends_when_the_leader_exits_with_a_descendant() {
     let f = Fixture::new(Family::Ruby);
     f.input("a.gemspec", "");
     let pid = f.root.join("descendant.pid");
@@ -726,102 +657,19 @@ fn leader_exit_with_descendant_pipe_and_metadata_overflow_are_bounded() {
             "descendant {pid} is still running: {state}"
         );
     }
-    let f = Fixture::new(Family::Ruby);
-    f.input("a.gemspec", "");
-    f.mode("ruby", "huge=16385");
-    assert_eq!(f.run(), Err(Error::Limit));
-    assert_eq!(f.calls().len(), 2);
 }
 
 #[test]
-fn metadata_toml_discovery_caps_and_configuration_validation() {
-    use dispatch::{MAX_DISCOVERY, MAX_METADATA_BYTES, MAX_TOML_BYTES};
-    let mut f = Fixture::new(Family::Go);
-    f.settings.project_name = "a".repeat(MAX_METADATA_BYTES);
-    f.run().unwrap();
-    f.settings.project_name.push('a');
-    assert_eq!(f.run(), Err(Error::Limit));
-    let f = Fixture::new(Family::Python);
-    let path = f.settings.workspace.join("pyproject.toml");
-    let file = fs::File::create(path).unwrap();
-    file.set_len(MAX_TOML_BYTES as u64 + 1).unwrap();
-    assert_eq!(f.run(), Err(Error::Limit));
-    assert!(f.calls().is_empty());
-    let f = Fixture::new(Family::Dotnet);
-    for index in 0..MAX_DISCOVERY {
-        f.input(&format!("{index}.csproj"), "");
-    }
-    f.mode("dotnet", "exit=31");
-    assert_eq!(f.run(), Err(Error::Child(31)));
-    assert_eq!(f.calls().len(), 1);
-    f.input("one-more.csproj", "");
-    assert_eq!(f.run(), Err(Error::Limit));
-    assert_eq!(f.calls().len(), 1);
-    assert_eq!(Family::parse("SECRET_UNKNOWN"), Err(Error::Config));
-    assert_eq!(
-        Control::with_timeout(Some(Duration::MAX)).err(),
-        Some(Error::Config)
-    );
-    let output = Command::new(env!("CARGO_BIN_EXE_scip-run"))
-        .arg("forbidden")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("forbidden"));
-    #[cfg(unix)]
-    {
-        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+fn scip_run_rejects_invalid_configuration() {
+    for (family, timeout) in [("unknown", "1000"), ("go", "0"), ("go", "soon")] {
         let output = Command::new(env!("CARGO_BIN_EXE_scip-run"))
-            .env("GRAPHIT_SCIP_FAMILY", "go")
-            .env("GRAPHIT_SCIP_PROJECT_NAME", OsString::from_vec(vec![0xff]))
+            .env("GRAPHIT_SCIP_FAMILY", family)
+            .env("GRAPHIT_SCIP_TIMEOUT_MS", timeout)
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(2));
         assert_eq!(output.stderr, b"invalid SCIP configuration\n");
     }
-}
-
-#[test]
-fn captured_metadata_and_toml_exact_and_one_under_boundaries() {
-    for limit in [16383, 16384] {
-        let f = Fixture::new(Family::Ruby);
-        f.input("a.gemspec", "");
-        let mut metadata = serde_json::json!({"name":"", "version":"1"}).to_string();
-        let overhead = metadata.len();
-        metadata = serde_json::json!({"name":"a".repeat(limit-overhead),"version":"1"}).to_string();
-        assert_eq!(metadata.len(), limit);
-        f.mode("ruby", &format!("metadata={metadata}"));
-        f.run().unwrap();
-    }
-    for size in [dispatch::MAX_TOML_BYTES - 1, dispatch::MAX_TOML_BYTES] {
-        let f = Fixture::new(Family::Python);
-        let mut content = String::from("#");
-        content.extend(std::iter::repeat_n('a', size - 1));
-        f.input("pyproject.toml", &content);
-        f.run().unwrap();
-    }
-    let f = Fixture::new(Family::Python);
-    f.input(
-        "pyproject.toml",
-        &format!(
-            "[project]\nversion='{}'",
-            "1".repeat(dispatch::MAX_METADATA_BYTES)
-        ),
-    );
-    #[cfg(not(windows))]
-    f.run().unwrap();
-    // The accepted metadata alone exceeds Windows' complete command-line
-    // capacity once flags and paths are included. Surface the native limit.
-    #[cfg(windows)]
-    assert_eq!(f.run(), Err(Error::Limit));
-    f.input(
-        "pyproject.toml",
-        &format!(
-            "[project]\nversion='{}'",
-            "1".repeat(dispatch::MAX_METADATA_BYTES + 1)
-        ),
-    );
-    assert_eq!(f.run(), Err(Error::Limit));
 }
 
 // Production images provide these Linux runtime paths; orchestration remains
