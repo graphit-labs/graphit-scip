@@ -1,78 +1,41 @@
-use aho_corasick::{AhoCorasickBuilder, AhoCorasickKind};
+//! Translate a host compilation database into the container's `/workspace`, optionally
+//! keeping only the translation units named by an allowlist.
+use aho_corasick::AhoCorasick;
 use caseless::{Caseless, default_case_fold_str};
 use regex::{Regex, RegexBuilder};
-use serde::de::{DeserializeSeed, Error as _, SeqAccess, Visitor};
+use serde_json::value::{RawValue, to_raw_value};
+use std::{borrow::Cow, collections::BTreeMap, fmt};
 
-use std::{collections::BTreeMap, fmt, io::Write};
-
-#[derive(Clone, Copy, Debug)]
-pub struct Limits {
-    pub input_bytes: usize,
-    pub allowlist_bytes: usize,
-    pub entries: usize,
-    pub output_bytes: usize,
-}
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            input_bytes: 128 * 1024 * 1024,
-            allowlist_bytes: 32 * 1024 * 1024,
-            entries: 1_000_000,
-            output_bytes: 128 * 1024 * 1024,
-        }
-    }
-}
-impl Limits {
-    pub fn validate(self) -> Result<Self, FilterError> {
-        if [
-            self.input_bytes,
-            self.allowlist_bytes,
-            self.entries,
-            self.output_bytes,
-        ]
-        .contains(&0)
-        {
-            Err(FilterError::InvalidLimits)
-        } else {
-            Ok(self)
-        }
-    }
-}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FilterError {
-    InvalidLimits,
     InvalidJson,
-    InvalidEntry,
     InvalidAllowlist,
     AmbiguousAllowlist,
-    Limit,
     InvalidRoot,
 }
 impl fmt::Display for FilterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::InvalidLimits => "limits must be positive",
-            Self::InvalidJson => "invalid compilation database JSON",
-            Self::InvalidEntry => "compilation entries must be objects",
-            Self::InvalidAllowlist => "invalid allowed-source manifest",
+            Self::InvalidJson => "compilation database must be a JSON array of objects",
+            Self::InvalidAllowlist => "allowed-source manifest must be a JSON array of strings",
             Self::AmbiguousAllowlist => "ambiguous Windows allowed-source names",
-            Self::Limit => "compilation database limit exceeded",
             Self::InvalidRoot => "host root must be an absolute path",
         })
     }
 }
 impl std::error::Error for FilterError {}
 
-use serde_json::value::RawValue;
-use std::borrow::Cow;
-
-#[derive(Debug)]
+/// One entry. Fields borrow the input as raw JSON unless rewritten, so unknown fields
+/// and numbers round-trip exactly.
+#[derive(Debug, serde::Serialize)]
+#[serde(transparent)]
 pub struct Command<'a> {
     fields: BTreeMap<String, Cow<'a, RawValue>>,
 }
 impl<'de> serde::Deserialize<'de> for Command<'de> {
-    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        let fields: BTreeMap<String, &'de RawValue> = serde::Deserialize::deserialize(de)?;
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let fields: BTreeMap<String, &'de RawValue> =
+            serde::Deserialize::deserialize(deserializer)?;
         Ok(Self {
             fields: fields
                 .into_iter()
@@ -81,230 +44,29 @@ impl<'de> serde::Deserialize<'de> for Command<'de> {
         })
     }
 }
-impl serde::Serialize for Command<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.fields.serialize(serializer)
-    }
-}
 impl Command<'_> {
     fn string(&self, key: &str) -> Option<String> {
-        self.fields
-            .get(key)
-            .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
+        serde_json::from_str(self.fields.get(key)?.get()).ok()
     }
-    fn set_string(&mut self, key: &str, value: &str, limit: usize) -> Result<(), FilterError> {
-        let mut output = BoundedBytes::new(limit);
-        serde_json::to_writer(&mut output, value).map_err(|_| FilterError::Limit)?;
-        self.set_encoded(key, output.into_vec())
+    fn set(&mut self, key: &str, value: Box<RawValue>) {
+        self.fields.insert(key.into(), Cow::Owned(value));
     }
-    fn set_encoded(&mut self, key: &str, bytes: Vec<u8>) -> Result<(), FilterError> {
-        let text = String::from_utf8(bytes).map_err(|_| FilterError::InvalidJson)?;
-        let raw = RawValue::from_string(text).map_err(|_| FilterError::InvalidJson)?;
-        self.fields.insert(key.into(), Cow::Owned(raw));
-        Ok(())
+    fn set_string(&mut self, key: &str, value: &str) {
+        self.set(key, to_raw_value(value).expect("a string serializes"));
     }
 }
 
-// One traversal limits depth without materializing foreign objects or numbers.
-// Numeric text and literal serde protocol-marker keys stay ordinary raw JSON.
-struct Depth(usize);
-impl<'de> DeserializeSeed<'de> for Depth {
-    type Value = ();
-    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
-        de.deserialize_any(self)
-    }
+pub fn parse_commands(bytes: &[u8]) -> Result<Vec<Command<'_>>, FilterError> {
+    serde_json::from_slice(bytes).map_err(|_| FilterError::InvalidJson)
 }
-impl<'de> Visitor<'de> for Depth {
-    type Value = ();
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("JSON with bounded depth")
-    }
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        if self.0 >= 128 {
-            return Err(A::Error::custom("depth"));
-        }
-        while map.next_key::<serde::de::IgnoredAny>()?.is_some() {
-            map.next_value_seed(Depth(self.0 + 1))?;
-        }
-        Ok(())
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        if self.0 >= 128 {
-            return Err(A::Error::custom("depth"));
-        }
-        while seq.next_element_seed(Depth(self.0 + 1))?.is_some() {}
-        Ok(())
-    }
-    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
-        Ok(())
-    }
+pub fn parse_allowlist(bytes: &[u8]) -> Result<Vec<String>, FilterError> {
+    serde_json::from_slice(bytes).map_err(|_| FilterError::InvalidAllowlist)
 }
-fn push_bounded<T>(values: &mut Vec<T>, value: T, limit: usize) -> Result<(), FilterError> {
-    if values.len() >= limit {
-        return Err(FilterError::Limit);
-    }
-    if values.len() == values.capacity() {
-        let desired = (values.len() + 1)
-            .max(values.capacity().saturating_mul(2))
-            .min(limit);
-        values
-            .try_reserve_exact(desired - values.len())
-            .map_err(|_| FilterError::Limit)?;
-    }
-    values.push(value);
-    Ok(())
+pub fn serialize(commands: &[Command<'_>]) -> Vec<u8> {
+    serde_json::to_vec(commands).expect("raw JSON serializes")
 }
 
-struct Entries(usize);
-impl<'de> DeserializeSeed<'de> for Entries {
-    type Value = Vec<Command<'de>>;
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_seq(self)
-    }
-}
-impl<'de> Visitor<'de> for Entries {
-    type Value = Vec<Command<'de>>;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a bounded array of objects")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut entries = Vec::new();
-        while entries.len() < self.0 {
-            let Some(value) = seq.next_element::<Command<'de>>()? else {
-                return Ok(entries);
-            };
-            push_bounded(&mut entries, value, self.0).map_err(|_| A::Error::custom("limit"))?;
-        }
-        if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-            return Err(A::Error::custom("limit"));
-        }
-        Ok(entries)
-    }
-}
-pub fn parse_commands(bytes: &[u8], limits: Limits) -> Result<Vec<Command<'_>>, FilterError> {
-    limits.validate()?;
-    if bytes.len() > limits.input_bytes {
-        return Err(FilterError::Limit);
-    }
-    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'[') {
-        return Err(FilterError::InvalidJson);
-    }
-    let mut de = serde_json::Deserializer::from_slice(bytes);
-    Depth(0)
-        .deserialize(&mut de)
-        .map_err(|_| FilterError::InvalidJson)?;
-    de.end().map_err(|_| FilterError::InvalidJson)?;
-    let mut de = serde_json::Deserializer::from_slice(bytes);
-    let value = Entries(limits.entries).deserialize(&mut de).map_err(|e| {
-        if e.to_string().starts_with("limit") {
-            FilterError::Limit
-        } else {
-            FilterError::InvalidEntry
-        }
-    })?;
-    de.end().map_err(|_| FilterError::InvalidJson)?;
-    Ok(value)
-}
-
-pub fn parse_allowlist(bytes: &[u8], limits: Limits) -> Result<Vec<String>, FilterError> {
-    limits.validate()?;
-    if bytes.len() > limits.allowlist_bytes {
-        return Err(FilterError::Limit);
-    }
-    // Check entry count before retaining each manifest string.
-    struct Names(usize);
-    impl<'de> Visitor<'de> for Names {
-        type Value = Vec<String>;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a bounded array of strings")
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            let mut result = Vec::new();
-            while result.len() < self.0 {
-                let Some(name) = seq.next_element::<String>()? else {
-                    return Ok(result);
-                };
-                push_bounded(&mut result, name, self.0).map_err(|_| A::Error::custom("limit"))?;
-            }
-            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                return Err(A::Error::custom("limit"));
-            }
-            Ok(result)
-        }
-    }
-    use serde::Deserializer as _;
-    let mut de = serde_json::Deserializer::from_slice(bytes);
-    let result = de.deserialize_seq(Names(limits.entries)).map_err(|e| {
-        if e.to_string().starts_with("limit") {
-            FilterError::Limit
-        } else {
-            FilterError::InvalidAllowlist
-        }
-    })?;
-    de.end().map_err(|_| FilterError::InvalidAllowlist)?;
-    Ok(result)
-}
-
-pub struct BoundedBytes {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-impl BoundedBytes {
-    pub fn new(limit: usize) -> Self {
-        Self {
-            bytes: Vec::new(),
-            limit,
-        }
-    }
-    pub fn into_vec(self) -> Vec<u8> {
-        self.bytes
-    }
-}
-impl Write for BoundedBytes {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let len = self
-            .bytes
-            .len()
-            .checked_add(bytes.len())
-            .filter(|n| *n <= self.limit)
-            .ok_or_else(|| std::io::Error::other("limit"))?;
-        if len > self.bytes.capacity() {
-            let capacity = len
-                .max(self.bytes.capacity().saturating_mul(2))
-                .min(self.limit);
-            self.bytes
-                .try_reserve_exact(capacity - self.bytes.len())
-                .map_err(|_| std::io::Error::other("allocation"))?;
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-pub fn serialize(commands: &[Command<'_>], limits: Limits) -> Result<Vec<u8>, FilterError> {
-    limits.validate()?;
-    let mut writer = BoundedBytes::new(limits.output_bytes);
-    serde_json::to_writer(&mut writer, commands).map_err(|_| FilterError::Limit)?;
-    Ok(writer.into_vec())
-}
-
+/// A drive-letter or UNC path.
 fn windows(value: &str) -> bool {
     let b = value.as_bytes();
     (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
@@ -342,12 +104,12 @@ fn normalize(value: &str) -> String {
 fn normalize_windows(value: &str) -> String {
     let value = value.replace('\\', "/");
     if value.as_bytes().get(1) == Some(&b':') {
-        let rest = normalize(&value[2..]);
-        format!("{}{rest}", &value[..2])
+        format!("{}{}", &value[..2], normalize(&value[2..]))
     } else {
         normalize(&value)
     }
 }
+/// `value` as an absolute `/workspace` path, if it lies under the host root.
 fn workspace_path(value: &str, root: &str, win: bool) -> Option<String> {
     let value_slash = if win {
         value.replace('\\', "/")
@@ -391,6 +153,7 @@ fn workspace_path(value: &str, root: &str, win: bool) -> Option<String> {
         candidates[roots.len()..].join("/")
     ))
 }
+/// The entry's source file relative to the workspace.
 fn source_relative(command: &Command<'_>, root: &str, win: bool) -> Option<String> {
     let source = command.string("file")?;
     let mapped = workspace_path(&source, root, win).or_else(|| {
@@ -403,14 +166,14 @@ fn source_relative(command: &Command<'_>, root: &str, win: bool) -> Option<Strin
     mapped.strip_prefix("/workspace/").map(str::to_string)
 }
 
+/// Replaces host-root path prefixes inside free-form argument text.
 struct Rewriter {
     prefixes: Vec<Regex>,
     joined_flag: Regex,
     win: bool,
-    limit: usize,
 }
 impl Rewriter {
-    fn new(root: &str, win: bool, limit: usize) -> Result<Self, FilterError> {
+    fn new(root: &str, win: bool) -> Result<Self, FilterError> {
         let mut variants = vec![root.to_string()];
         if win {
             variants.extend([root.replace('\\', "/"), root.replace('/', "\\")]);
@@ -424,7 +187,6 @@ impl Rewriter {
             .map(|s| {
                 RegexBuilder::new(&regex::escape(s))
                     .case_insensitive(win)
-                    .size_limit(8 * 1024 * 1024)
                     .build()
                     .map_err(|_| FilterError::InvalidRoot)
             })
@@ -433,10 +195,10 @@ impl Rewriter {
             prefixes,
             joined_flag: Regex::new(r"(?:^|\s)-[A-Za-z][A-Za-z0-9_-]*$").expect("fixed regex"),
             win,
-            limit,
         })
     }
-    fn rewrite(&self, value: &str, single: bool) -> Result<String, FilterError> {
+    /// `single` treats the value as one argument; otherwise it is a shell-like command line.
+    fn rewrite(&self, value: &str, single: bool) -> String {
         let mut value = value.to_string();
         for prefix in &self.prefixes {
             let mut out = String::new();
@@ -473,98 +235,45 @@ impl Rewriter {
                     end += c.len_utf8();
                     previous_char = Some(c);
                 }
-                append(&mut out, &value[cursor..m.start()], self.limit)?;
-                append(&mut out, "/workspace", self.limit)?;
+                out.push_str(&value[cursor..m.start()]);
+                out.push_str("/workspace");
                 let suffix = &value[m.end()..end];
                 if self.win {
-                    for c in suffix.chars() {
-                        let mut bytes = [0; 4];
-                        append(
-                            &mut out,
-                            if c == '\\' {
-                                "/"
-                            } else {
-                                c.encode_utf8(&mut bytes)
-                            },
-                            self.limit,
-                        )?;
-                    }
+                    out.push_str(&suffix.replace('\\', "/"));
                 } else {
-                    append(&mut out, suffix, self.limit)?;
+                    out.push_str(suffix);
                 }
                 cursor = end;
             }
-            append(&mut out, &value[cursor..], self.limit)?;
+            out.push_str(&value[cursor..]);
             value = out;
         }
-        Ok(value)
+        value
     }
 }
-fn append(output: &mut String, part: &str, limit: usize) -> Result<(), FilterError> {
-    if output
-        .len()
-        .checked_add(part.len())
-        .is_none_or(|n| n > limit)
-    {
-        return Err(FilterError::Limit);
-    }
-    let len = output.len() + part.len();
-    if len > output.capacity() {
-        let capacity = len.max(output.capacity().saturating_mul(2)).min(limit);
-        output
-            .try_reserve_exact(capacity - output.len())
-            .map_err(|_| FilterError::Limit)?;
-    }
-    output.push_str(part);
-    Ok(())
-}
-fn canonicalize(
-    value: String,
-    original: Option<&str>,
-    canonical: Option<&str>,
-    win: bool,
-    limit: usize,
-) -> Result<String, FilterError> {
-    let (Some(old), Some(new)) = (original, canonical) else {
-        return Ok(value);
+
+/// On Windows hosts, respell source references from `old` to the allowlist's canonical `new`.
+fn canonicalize(value: String, rename: Option<(&str, &str)>, win: bool) -> String {
+    let Some((old, new)) = rename.filter(|_| win) else {
+        return value;
     };
-    if !win {
-        return Ok(value);
-    }
-    if [old.len(), new.len()]
-        .into_iter()
-        .any(|n| n > MAX_SOURCE_PATTERN_BYTES - "/workspace/".len())
-    {
-        return Err(FilterError::Limit);
-    }
-    let mut value = value;
-    for (old, new) in [
-        (format!("/workspace/{old}"), format!("/workspace/{new}")),
-        (old.to_string(), new.to_string()),
-    ] {
-        value = replace_windows_source(value, &old, &new, limit)?;
-    }
-    Ok(value)
+    let value = replace_windows_source(
+        value,
+        &format!("/workspace/{old}"),
+        &format!("/workspace/{new}"),
+    );
+    replace_windows_source(value, old, new)
 }
 
-pub const MAX_SOURCE_PATTERN_BYTES: usize = 128 * 1024;
-
-fn windows_fold(value: &str, limit: usize) -> Result<String, FilterError> {
-    // One input scalar can expand to several folded scalars. Bound this scratch
-    // buffer before growing it, independently of the retained output buffer.
-    let budget = limit.checked_mul(12).ok_or(FilterError::Limit)?;
-    let mut folded = String::new();
-    for c in value
+fn windows_fold(value: &str) -> String {
+    value
         .chars()
         .map(|c| if c == '\\' { '/' } else { c })
         .default_case_fold()
-    {
-        let mut bytes = [0; 4];
-        append(&mut folded, c.encode_utf8(&mut bytes), budget)?;
-    }
-    Ok(folded)
+        .collect()
 }
 
+/// Maps offsets in the folded text back to the original text.
 #[derive(Clone)]
 struct FoldPosition<'a> {
     chars: std::str::CharIndices<'a>,
@@ -585,34 +294,17 @@ impl FoldPosition<'_> {
     }
 }
 
-fn replace_windows_source(
-    value: String,
-    old: &str,
-    new: &str,
-    limit: usize,
-) -> Result<String, FilterError> {
-    let folded = windows_fold(&value, limit)?;
-    if old.len() > MAX_SOURCE_PATTERN_BYTES {
-        return Err(FilterError::Limit);
-    }
-    let needle = windows_fold(old, MAX_SOURCE_PATTERN_BYTES)?;
+/// Replace whole-path occurrences of `old` (full Unicode case folding, either separator).
+fn replace_windows_source(value: String, old: &str, new: &str) -> String {
+    let folded = windows_fold(&value);
+    let needle = windows_fold(old);
     if folded == needle {
-        let mut result = String::new();
-        append(&mut result, new, limit)?;
-        return Ok(result);
+        return new.to_string();
     }
     if needle.is_empty() || !folded.contains(&needle) {
-        if value.len() > limit {
-            return Err(FilterError::Limit);
-        }
-        return Ok(value);
+        return value;
     }
-    let matcher = AhoCorasickBuilder::new()
-        .kind(Some(AhoCorasickKind::ContiguousNFA))
-        .dense_depth(0)
-        .prefilter(false)
-        .build([&needle])
-        .map_err(|_| FilterError::Limit)?;
+    let matcher = AhoCorasick::new([&needle]).expect("one literal pattern");
     let mut start_position = FoldPosition {
         chars: value.char_indices(),
         folded: 0,
@@ -633,15 +325,16 @@ fn replace_windows_source(
             if !previous.is_some_and(|c| c.is_ascii_alphanumeric() || "_./\\".contains(c))
                 && !next.is_some_and(|c| !c.is_whitespace() && !matches!(c, '\'' | '"'))
             {
-                append(&mut result, &value[cursor..from], limit)?;
-                append(&mut result, new, limit)?;
+                result.push_str(&value[cursor..from]);
+                result.push_str(new);
                 cursor = to;
             }
         }
     }
-    append(&mut result, &value[cursor..], limit)?;
-    Ok(result)
+    result.push_str(&value[cursor..]);
+    result
 }
+
 const FLAGS: [&str; 9] = [
     "-include",
     "-idirafter",
@@ -653,6 +346,7 @@ const FLAGS: [&str; 9] = [
     "-F",
     "-o",
 ];
+/// Windows: forward slashes in path arguments, including joined path flags.
 fn normalize_argument(value: String) -> String {
     if !value.contains('\\') || windows(&value) {
         return value;
@@ -662,12 +356,13 @@ fn normalize_argument(value: String) -> String {
             return format!("{flag}{}", rest.replace('\\', "/"));
         }
     }
-    if !value.starts_with('-') {
-        value.replace('\\', "/")
-    } else {
+    if value.starts_with('-') {
         value
+    } else {
+        value.replace('\\', "/")
     }
 }
+/// Windows: forward slashes in joined path flags inside a command line.
 fn normalize_command(value: String) -> String {
     let pattern =
         Regex::new(r#"-(?:include|idirafter|isystem|iquote|imacros|iframework|I|F|o)[^\s"']+"#)
@@ -690,129 +385,46 @@ fn normalize_command(value: String) -> String {
     output
 }
 
-fn rewrite_arguments<F: FnMut(&RawValue) -> Result<Option<String>, FilterError>>(
-    raw: &RawValue,
-    limit: usize,
-    mut change: F,
-) -> Result<Vec<u8>, FilterError> {
-    struct Arguments<'a, F> {
-        output: BoundedBytes,
-        change: &'a mut F,
-    }
-    impl<'de, F: FnMut(&RawValue) -> Result<Option<String>, FilterError>> Visitor<'de>
-        for Arguments<'_, F>
-    {
-        type Value = Vec<u8>;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("an argument array")
-        }
-        fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Vec<u8>, A::Error> {
-            self.output.write_all(b"[").map_err(A::Error::custom)?;
-            let mut first = true;
-            while let Some(value) = seq.next_element::<&RawValue>()? {
-                if !first {
-                    self.output.write_all(b",").map_err(A::Error::custom)?;
-                }
-                first = false;
-                if let Some(value) = (self.change)(value).map_err(A::Error::custom)? {
-                    serde_json::to_writer(&mut self.output, &value).map_err(A::Error::custom)?;
-                } else {
-                    self.output
-                        .write_all(value.get().as_bytes())
-                        .map_err(A::Error::custom)?;
-                }
-            }
-            self.output.write_all(b"]").map_err(A::Error::custom)?;
-            Ok(self.output.into_vec())
-        }
-    }
-    use serde::Deserializer as _;
-    let mut de = serde_json::Deserializer::from_str(raw.get());
-    let output = de
-        .deserialize_seq(Arguments {
-            output: BoundedBytes::new(limit),
-            change: &mut change,
-        })
-        .map_err(|_| FilterError::Limit)?;
-    de.end().map_err(|_| FilterError::InvalidJson)?;
-    Ok(output)
-}
-
+/// Translate every entry under `root` into `/workspace`. With an allowlist, entries whose
+/// source resolves outside it are dropped; entries whose source cannot be resolved are kept
+/// and counted.
 pub fn transform<'a>(
     commands: Vec<Command<'a>>,
     root: &str,
     allowed: Option<Vec<String>>,
-    limits: Limits,
 ) -> Result<(Vec<Command<'a>>, usize), FilterError> {
-    limits.validate()?;
-    if commands.len() > limits.entries || root.len() > 32 * 1024 {
-        return Err(FilterError::Limit);
-    }
     let win = windows(root);
-    if root.is_empty() || (!win && !root.starts_with('/')) {
+    if !win && !root.starts_with('/') {
         return Err(FilterError::InvalidRoot);
     }
+    let key = |name: &str| {
+        if win {
+            default_case_fold_str(name)
+        } else {
+            name.to_string()
+        }
+    };
     let allowed = allowed
         .map(|names| {
-            if names.len() > limits.entries {
-                return Err(FilterError::Limit);
-            }
             let mut lookup = BTreeMap::new();
             for name in names {
-                if name.len() > limits.allowlist_bytes {
-                    return Err(FilterError::Limit);
-                }
-                let key = if win {
-                    default_case_fold_str(&name)
-                } else {
-                    name.clone()
-                };
-                if lookup.get(&key).is_some_and(|old| old != &name) {
+                if lookup.get(&key(&name)).is_some_and(|old| old != &name) {
                     return Err(FilterError::AmbiguousAllowlist);
                 }
-                lookup.insert(key, name);
+                lookup.insert(key(&name), name);
             }
             Ok(lookup)
         })
         .transpose()?;
-    let rewrite = Rewriter::new(root, win, limits.output_bytes)?;
-    struct Count {
-        bytes: usize,
-        limit: usize,
-    }
-    impl Write for Count {
-        fn write(&mut self, part: &[u8]) -> std::io::Result<usize> {
-            self.bytes = self
-                .bytes
-                .checked_add(part.len())
-                .filter(|n| *n <= self.limit)
-                .ok_or_else(|| std::io::Error::other("limit"))?;
-            Ok(part.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    if limits.output_bytes < 2 {
-        return Err(FilterError::Limit);
-    }
-    let mut output_budget = Count {
-        bytes: 2,
-        limit: limits.output_bytes,
-    };
+    let rewrite = Rewriter::new(root, win)?;
     let mut retained = Vec::new();
     let mut unresolved = 0;
     for mut command in commands {
         let original = source_relative(&command, root, win);
         let mut rel = original.clone();
         if let Some(lookup) = &allowed {
-            if let Some(ref r) = rel {
-                let key = if win {
-                    default_case_fold_str(r)
-                } else {
-                    r.clone()
-                };
-                let Some(canonical) = lookup.get(&key) else {
+            if let Some(r) = &rel {
+                let Some(canonical) = lookup.get(&key(r)) else {
                     continue;
                 };
                 rel = Some(canonical.clone());
@@ -820,6 +432,7 @@ pub fn transform<'a>(
                 unresolved += 1;
             }
         }
+        // A directory inside the source's own path takes the canonical spelling too.
         let mut relative = None;
         if win
             && let (Some(old), Some(new), Some(directory)) = (
@@ -852,93 +465,66 @@ pub fn transform<'a>(
                     } else {
                         format!("/workspace/{prefix}")
                     },
-                    limits.output_bytes,
-                )?;
+                );
                 relative = Some((
                     old_parts[dir.len()..].join("/"),
                     new_parts[dir.len().min(new_parts.len())..].join("/"),
                 ));
             }
         }
+        let rename = original.as_deref().zip(rel.as_deref());
+        let relative_rename = relative
+            .as_ref()
+            .map(|(old, new)| (old.as_str(), new.as_str()));
+        let respell =
+            |value: String| canonicalize(canonicalize(value, rename, win), relative_rename, win);
         for key in ["directory", "file"] {
             if key == "file"
                 && let Some(r) = &rel
             {
-                command.set_string(key, &format!("/workspace/{r}"), limits.output_bytes)?;
+                command.set_string(key, &format!("/workspace/{r}"));
                 continue;
             }
             if let Some(value) = command.string(key) {
                 let value = workspace_path(&value, root, win)
-                    .map(Ok)
-                    .unwrap_or_else(|| rewrite.rewrite(&value, true))?;
-                command.set_string(key, &value, limits.output_bytes)?;
+                    .unwrap_or_else(|| rewrite.rewrite(&value, true));
+                command.set_string(key, &value);
             }
         }
         if let Some(value) = command.string("command") {
-            let value_new = rewrite.rewrite(&value, false)?;
-            let value_new = canonicalize(
-                value_new,
-                original.as_deref(),
-                rel.as_deref(),
-                win,
-                limits.output_bytes,
-            )?;
-            let value_new = canonicalize(
-                value_new,
-                relative.as_ref().map(|r| r.0.as_str()),
-                relative.as_ref().map(|r| r.1.as_str()),
-                win,
-                limits.output_bytes,
-            )?;
+            let value = respell(rewrite.rewrite(&value, false));
             command.set_string(
                 "command",
-                &if win {
-                    normalize_command(value_new)
-                } else {
-                    value_new
-                },
-                limits.output_bytes,
-            )?;
+                &if win { normalize_command(value) } else { value },
+            );
         }
-        if let Some(raw) = command
+        let arguments = command
             .fields
             .get("arguments")
-            .filter(|v| v.get().starts_with('['))
-        {
-            let encoded = rewrite_arguments(raw, limits.output_bytes, |raw| {
-                let Ok(value) = serde_json::from_str::<String>(raw.get()) else {
-                    return Ok(None);
-                };
-                let value_new = rewrite.rewrite(&value, true)?;
-                let value_new = canonicalize(
-                    value_new,
-                    original.as_deref(),
-                    rel.as_deref(),
-                    win,
-                    limits.output_bytes,
-                )?;
-                let value_new = canonicalize(
-                    value_new,
-                    relative.as_ref().map(|r| r.0.as_str()),
-                    relative.as_ref().map(|r| r.1.as_str()),
-                    win,
-                    limits.output_bytes,
-                )?;
-                Ok(Some(if win {
-                    normalize_argument(value_new)
-                } else {
-                    value_new
-                }))
-            })?;
-            command.set_encoded("arguments", encoded)?;
+            .and_then(|raw| serde_json::from_str::<Vec<&RawValue>>(raw.get()).ok());
+        if let Some(arguments) = arguments {
+            // Rewrite string arguments; keep anything else as it was.
+            let arguments: Vec<Box<RawValue>> = arguments
+                .into_iter()
+                .map(|raw| match serde_json::from_str::<String>(raw.get()) {
+                    Ok(value) => {
+                        let value = respell(rewrite.rewrite(&value, true));
+                        let value = if win {
+                            normalize_argument(value)
+                        } else {
+                            value
+                        };
+                        to_raw_value(&value).expect("a string serializes")
+                    }
+                    Err(_) => raw.to_owned(),
+                })
+                .collect();
+            command.set(
+                "arguments",
+                to_raw_value(&arguments).expect("raw JSON serializes"),
+            );
         }
-        if !retained.is_empty() {
-            output_budget
-                .write_all(b",")
-                .map_err(|_| FilterError::Limit)?;
-        }
-        serde_json::to_writer(&mut output_budget, &command).map_err(|_| FilterError::Limit)?;
-        push_bounded(&mut retained, command, limits.entries)?;
+        retained.push(command);
     }
     Ok((retained, unresolved))
 }
