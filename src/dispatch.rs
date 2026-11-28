@@ -355,11 +355,19 @@ pub fn run(settings: &Settings, control: &Control) -> Result<(), Error> {
                 flag("-Dmaven.repo.local=", &settings.cache.join("maven")),
             );
             runner.cache_env("GRADLE_USER_HOME", "gradle");
+            // SemanticDB output is rebuilt on every run; clear it so deleted sources leave no symbols.
+            let target = settings.project.join("java-target");
+            match fs::remove_dir_all(&target) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(Error::Io);
+                }
+                _ => {}
+            }
             let mut command = runner.command("scip-java");
             command
                 .arg("index")
                 .arg(flag("--output=", output))
-                .arg(flag("--targetroot=", &settings.project.join("java-target")));
+                .arg(flag("--targetroot=", &target));
             runner.run(command)?;
         }
         Family::Clang => {
