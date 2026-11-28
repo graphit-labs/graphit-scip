@@ -1,7 +1,4 @@
-//! Translate a host compilation database into the container's `/workspace`, optionally
-//! keeping only the translation units named by an allowlist.
-use aho_corasick::AhoCorasick;
-use caseless::{Caseless, default_case_fold_str};
+//! Translate a host compilation database into the container's `/workspace`.
 use regex::{Regex, RegexBuilder};
 use serde_json::value::{RawValue, to_raw_value};
 use std::{borrow::Cow, collections::BTreeMap, fmt};
@@ -9,16 +6,12 @@ use std::{borrow::Cow, collections::BTreeMap, fmt};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FilterError {
     InvalidJson,
-    InvalidAllowlist,
-    AmbiguousAllowlist,
     InvalidRoot,
 }
 impl fmt::Display for FilterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::InvalidJson => "compilation database must be a JSON array of objects",
-            Self::InvalidAllowlist => "allowed-source manifest must be a JSON array of strings",
-            Self::AmbiguousAllowlist => "ambiguous Windows allowed-source names",
             Self::InvalidRoot => "host root must be an absolute path",
         })
     }
@@ -58,9 +51,6 @@ impl Command<'_> {
 
 pub fn parse_commands(bytes: &[u8]) -> Result<Vec<Command<'_>>, FilterError> {
     serde_json::from_slice(bytes).map_err(|_| FilterError::InvalidJson)
-}
-pub fn parse_allowlist(bytes: &[u8]) -> Result<Vec<String>, FilterError> {
-    serde_json::from_slice(bytes).map_err(|_| FilterError::InvalidAllowlist)
 }
 pub fn serialize(commands: &[Command<'_>]) -> Vec<u8> {
     serde_json::to_vec(commands).expect("raw JSON serializes")
@@ -252,89 +242,6 @@ impl Rewriter {
     }
 }
 
-/// On Windows hosts, respell source references from `old` to the allowlist's canonical `new`.
-fn canonicalize(value: String, rename: Option<(&str, &str)>, win: bool) -> String {
-    let Some((old, new)) = rename.filter(|_| win) else {
-        return value;
-    };
-    let value = replace_windows_source(
-        value,
-        &format!("/workspace/{old}"),
-        &format!("/workspace/{new}"),
-    );
-    replace_windows_source(value, old, new)
-}
-
-fn windows_fold(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| if c == '\\' { '/' } else { c })
-        .default_case_fold()
-        .collect()
-}
-
-/// Maps offsets in the folded text back to the original text.
-#[derive(Clone)]
-struct FoldPosition<'a> {
-    chars: std::str::CharIndices<'a>,
-    folded: usize,
-    original: usize,
-}
-impl FoldPosition<'_> {
-    fn advance(&mut self, target: usize) -> Option<usize> {
-        while self.folded < target {
-            let (index, c) = self.chars.next()?;
-            self.original = index + c.len_utf8();
-            self.folded += std::iter::once(if c == '\\' { '/' } else { c })
-                .default_case_fold()
-                .map(char::len_utf8)
-                .sum::<usize>();
-        }
-        (self.folded == target).then_some(self.original)
-    }
-}
-
-/// Replace whole-path occurrences of `old` (full Unicode case folding, either separator).
-fn replace_windows_source(value: String, old: &str, new: &str) -> String {
-    let folded = windows_fold(&value);
-    let needle = windows_fold(old);
-    if folded == needle {
-        return new.to_string();
-    }
-    if needle.is_empty() || !folded.contains(&needle) {
-        return value;
-    }
-    let matcher = AhoCorasick::new([&needle]).expect("one literal pattern");
-    let mut start_position = FoldPosition {
-        chars: value.char_indices(),
-        folded: 0,
-        original: 0,
-    };
-    let mut end_position = start_position.clone();
-    let mut cursor = 0;
-    let mut result = String::new();
-    for found in matcher.find_overlapping_iter(&folded) {
-        let original_start = start_position.advance(found.start());
-        let original_end = end_position.advance(found.end());
-        if let (Some(from), Some(to)) = (original_start, original_end) {
-            if from < cursor {
-                continue;
-            }
-            let previous = value[..from].chars().next_back();
-            let next = value[to..].chars().next();
-            if !previous.is_some_and(|c| c.is_ascii_alphanumeric() || "_./\\".contains(c))
-                && !next.is_some_and(|c| !c.is_whitespace() && !matches!(c, '\'' | '"'))
-            {
-                result.push_str(&value[cursor..from]);
-                result.push_str(new);
-                cursor = to;
-            }
-        }
-    }
-    result.push_str(&value[cursor..]);
-    result
-}
-
 const FLAGS: [&str; 9] = [
     "-include",
     "-idirafter",
@@ -362,6 +269,26 @@ fn normalize_argument(value: String) -> String {
         value.replace('\\', "/")
     }
 }
+/// Windows: the entry's relative source, as written in `file`, with forward slashes
+/// wherever it stands as a whole word in the command line.
+fn slash_source(value: String, file: &str) -> String {
+    if !file.contains('\\') || windows(file) {
+        return value;
+    }
+    let boundary = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\''));
+    let mut output = String::new();
+    let mut cursor = 0;
+    for (start, _) in value.match_indices(file) {
+        let end = start + file.len();
+        if boundary(value[..start].chars().next_back()) && boundary(value[end..].chars().next()) {
+            output.push_str(&value[cursor..start]);
+            output.push_str(&file.replace('\\', "/"));
+            cursor = end;
+        }
+    }
+    output.push_str(&value[cursor..]);
+    output
+}
 /// Windows: forward slashes in joined path flags inside a command line.
 fn normalize_command(value: String) -> String {
     let pattern =
@@ -385,104 +312,24 @@ fn normalize_command(value: String) -> String {
     output
 }
 
-/// Translate every entry under `root` into `/workspace`. With an allowlist, entries whose
-/// source resolves outside it are dropped; entries whose source cannot be resolved are kept
-/// and counted.
+/// Translate every entry's paths under `root` into `/workspace`; other paths are kept.
 pub fn transform<'a>(
-    commands: Vec<Command<'a>>,
+    mut commands: Vec<Command<'a>>,
     root: &str,
-    allowed: Option<Vec<String>>,
-) -> Result<(Vec<Command<'a>>, usize), FilterError> {
+) -> Result<Vec<Command<'a>>, FilterError> {
     let win = windows(root);
     if !win && !root.starts_with('/') {
         return Err(FilterError::InvalidRoot);
     }
-    let key = |name: &str| {
-        if win {
-            default_case_fold_str(name)
-        } else {
-            name.to_string()
-        }
-    };
-    let allowed = allowed
-        .map(|names| {
-            let mut lookup = BTreeMap::new();
-            for name in names {
-                if lookup.get(&key(&name)).is_some_and(|old| old != &name) {
-                    return Err(FilterError::AmbiguousAllowlist);
-                }
-                lookup.insert(key(&name), name);
-            }
-            Ok(lookup)
-        })
-        .transpose()?;
     let rewrite = Rewriter::new(root, win)?;
-    let mut retained = Vec::new();
-    let mut unresolved = 0;
-    for mut command in commands {
-        let original = source_relative(&command, root, win);
-        let mut rel = original.clone();
-        if let Some(lookup) = &allowed {
-            if let Some(r) = &rel {
-                let Some(canonical) = lookup.get(&key(r)) else {
-                    continue;
-                };
-                rel = Some(canonical.clone());
-            } else {
-                unresolved += 1;
-            }
-        }
-        // A directory inside the source's own path takes the canonical spelling too.
-        let mut relative = None;
-        if win
-            && let (Some(old), Some(new), Some(directory)) = (
-                &original,
-                &rel,
-                command
-                    .string("directory")
-                    .and_then(|s| workspace_path(&s, root, win)),
-            )
-        {
-            let dir: Vec<&str> = directory
-                .strip_prefix("/workspace/")
-                .unwrap_or("")
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .collect();
-            let old_parts: Vec<&str> = old.split('/').collect();
-            let new_parts: Vec<&str> = new.split('/').collect();
-            if dir.len() <= old_parts.len()
-                && dir
-                    .iter()
-                    .zip(&old_parts)
-                    .all(|(a, b)| default_case_fold_str(a) == default_case_fold_str(b))
-            {
-                let prefix = new_parts[..dir.len().min(new_parts.len())].join("/");
-                command.set_string(
-                    "directory",
-                    &if prefix.is_empty() {
-                        "/workspace".into()
-                    } else {
-                        format!("/workspace/{prefix}")
-                    },
-                );
-                relative = Some((
-                    old_parts[dir.len()..].join("/"),
-                    new_parts[dir.len().min(new_parts.len())..].join("/"),
-                ));
-            }
-        }
-        let rename = original.as_deref().zip(rel.as_deref());
-        let relative_rename = relative
-            .as_ref()
-            .map(|(old, new)| (old.as_str(), new.as_str()));
-        let respell =
-            |value: String| canonicalize(canonicalize(value, rename, win), relative_rename, win);
+    for command in &mut commands {
+        let source = source_relative(command, root, win);
+        let file = command.string("file");
         for key in ["directory", "file"] {
             if key == "file"
-                && let Some(r) = &rel
+                && let Some(source) = &source
             {
-                command.set_string(key, &format!("/workspace/{r}"));
+                command.set_string(key, &format!("/workspace/{source}"));
                 continue;
             }
             if let Some(value) = command.string(key) {
@@ -492,11 +339,14 @@ pub fn transform<'a>(
             }
         }
         if let Some(value) = command.string("command") {
-            let value = respell(rewrite.rewrite(&value, false));
-            command.set_string(
-                "command",
-                &if win { normalize_command(value) } else { value },
-            );
+            let mut value = rewrite.rewrite(&value, false);
+            if win {
+                value = normalize_command(value);
+                if let Some(file) = &file {
+                    value = slash_source(value, file);
+                }
+            }
+            command.set_string("command", &value);
         }
         let arguments = command
             .fields
@@ -508,7 +358,7 @@ pub fn transform<'a>(
                 .into_iter()
                 .map(|raw| match serde_json::from_str::<String>(raw.get()) {
                     Ok(value) => {
-                        let value = respell(rewrite.rewrite(&value, true));
+                        let value = rewrite.rewrite(&value, true);
                         let value = if win {
                             normalize_argument(value)
                         } else {
@@ -524,7 +374,6 @@ pub fn transform<'a>(
                 to_raw_value(&arguments).expect("raw JSON serializes"),
             );
         }
-        retained.push(command);
     }
-    Ok((retained, unresolved))
+    Ok(commands)
 }

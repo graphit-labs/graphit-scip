@@ -291,28 +291,11 @@ pub fn run(settings: &Settings, control: &Control) -> Result<(), Error> {
                 } else if workspace.join("yarn.lock").is_file() {
                     command.arg("--yarn-workspaces");
                 }
-                command.arg("--output").arg(output);
             } else {
-                // Without a project tsconfig, index all JS/TS with a generated one (unless the cache provides it).
-                let config = settings.cache.join("graphit-tsconfig.json");
-                if !config.is_file() {
-                    let root = workspace.to_str().ok_or(Error::Config)?;
-                    let exclude = ["node_modules", ".git", ".graphit", ".build"]
-                        .map(|name| format!("{root}/**/{name}"));
-                    let generated = serde_json::json!({
-                        "compilerOptions": {"allowJs": true},
-                        "include": [format!("{root}/**/*")],
-                        "exclude": exclude,
-                    });
-                    fs::write(&config, generated.to_string()).map_err(|_| Error::Io)?;
-                }
-                command
-                    .arg("--cwd")
-                    .arg(workspace)
-                    .arg("--output")
-                    .arg(output)
-                    .arg(config);
+                // scip-typescript writes the inferred tsconfig.json into /workspace (the overlay).
+                command.arg("--infer-tsconfig");
             }
+            command.arg("--output").arg(output);
             runner.run(command)?;
         }
         Family::Python => {

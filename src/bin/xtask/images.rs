@@ -77,8 +77,6 @@ impl Fixture<'_> {
                 &format!("GRAPHIT_SCIP_UID={uid}"),
                 "-e",
                 &format!("GRAPHIT_SCIP_GID={gid}"),
-                "-e",
-                &format!("GRAPHIT_SCIP_HOST_ROOT={}", self.source.display()),
             ]);
         }
         command.args([

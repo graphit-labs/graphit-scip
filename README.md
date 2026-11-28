@@ -26,16 +26,21 @@ the rest are also published for linux/arm64. Tags: `MAJOR.MINOR.PATCH`,
 
 ## Running an image
 
+The caller passes the project and gets back `index.scip`. The project is
+read-only to the image: every write (build output, dependency installs,
+generated configuration) lands in a writable layer on top of it, and caches
+that make the next run faster live in `/cache`.
+
 | Mount / variable | Meaning |
 | --- | --- |
-| `/source` (read-only) + `/overlay` (empty, e.g. tmpfs) with `GRAPHIT_SCIP_OVERLAY=1` | The entrypoint mounts an OverlayFS of `/source` at `/workspace`, so build output never touches the project. Needs `--cap-add=SYS_ADMIN --security-opt=apparmor=unconfined`. |
-| `/workspace` | Alternatively, mount the project here directly (writable). |
-| `/cache` | Persistent dependency caches; `HOME`, `TMPDIR` and the XDG dirs live here too. |
+| `/source` (read-only) + `/overlay` (empty, e.g. tmpfs) with `GRAPHIT_SCIP_OVERLAY=1` | The entrypoint mounts an OverlayFS of `/source` at `/workspace`; writes go to `/overlay` and never reach the project. Needs `--cap-add=SYS_ADMIN --security-opt=apparmor=unconfined`. |
+| `/workspace` | Alternatively, a writable layer the caller prepared over the project (for example its own overlay), never the project itself. |
+| `/cache` | Persistent, one per project, so reindexing reuses dependency and build caches; `HOME`, `TMPDIR` and the XDG dirs live here too. |
 | `/output` | Receives `index.scip`. |
 | `GRAPHIT_SCIP_UID`, `GRAPHIT_SCIP_GID` | Numeric user the indexer runs as. |
 | `GRAPHIT_SCIP_OWNER=output-mount` | Instead of UID/GID: run as the owner of `/output` (used for Windows hosts). |
 | `GRAPHIT_SCIP_TIMEOUT_MS` | Optional deadline for the whole run. |
-| `GRAPHIT_SCIP_HOST_ROOT` | Clang only: the project's host path, so absolute paths in a host `compile_commands.json` are translated to `/workspace`. |
+| `GRAPHIT_SCIP_HOST_ROOT` | Clang only: the project's path as the host sees it, so absolute host paths in `compile_commands.json` are translated to `/workspace`. Other families ignore it. |
 | `GRAPHIT_SCIP_PROJECT_NAME` | Package name for scip-python, and for scip-ruby without a gemspec (default `workspace`). |
 
 ```sh

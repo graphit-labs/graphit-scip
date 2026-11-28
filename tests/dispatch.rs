@@ -204,17 +204,15 @@ fn all_ten_journeys_execute_real_tools_with_isolated_paths() {
 }
 
 #[test]
-fn typescript_priority_and_provided_or_generated_configuration() {
+fn typescript_workspace_flags_or_inferred_configuration() {
     for (files, flag) in [
         (
             vec!["tsconfig.json", "pnpm-lock.yaml", "yarn.lock"],
-            Some("--pnpm-workspaces"),
+            "--pnpm-workspaces",
         ),
-        (
-            vec!["tsconfig.json", "yarn.lock"],
-            Some("--yarn-workspaces"),
-        ),
-        (vec!["tsconfig.json"], None),
+        (vec!["tsconfig.json", "yarn.lock"], "--yarn-workspaces"),
+        (vec!["tsconfig.json"], "--output"),
+        (vec!["yarn.lock"], "--infer-tsconfig"),
     ] {
         let f = Fixture::new(Family::TypeScript);
         for file in files {
@@ -222,28 +220,8 @@ fn typescript_priority_and_provided_or_generated_configuration() {
         }
         f.run().unwrap();
         let calls = f.calls();
-        let arguments = args(&calls[0]);
-        assert_eq!(arguments.get(1).copied(), flag.or(Some("--output")));
-    }
-    for provided in [false, true] {
-        let f = Fixture::new(Family::TypeScript);
-        let config = f.settings.cache.join("graphit-tsconfig.json");
-        if provided {
-            fs::write(&config, "EXACT CODE PROVIDED CONFIG").unwrap();
-        }
-        f.run().unwrap();
-        if provided {
-            assert_eq!(
-                fs::read_to_string(&config).unwrap(),
-                "EXACT CODE PROVIDED CONFIG"
-            );
-        } else {
-            let config: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-            assert_eq!(config["compilerOptions"]["allowJs"], true);
-            assert_eq!(config["exclude"].as_array().unwrap().len(), 4);
-        }
-        let calls = f.calls();
-        assert_eq!(args(&calls[0]).last(), Some(&config.to_str().unwrap()));
+        assert_eq!(args(&calls[0]).get(1).copied(), Some(flag));
+        assert!(fs::read_dir(&f.settings.cache).unwrap().next().is_none());
     }
 }
 

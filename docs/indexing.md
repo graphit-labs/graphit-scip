@@ -3,8 +3,14 @@
 `graphit-scip-run` runs inside the image, in `/workspace`, as the unprivileged
 user. It removes any old `/output/index.scip`, runs the steps below for
 `GRAPHIT_SCIP_FAMILY`, checks that the indexer wrote a nonempty index, and
-fills in the index's position encoding. Dependency caches live under `/cache`,
-so a second run of the same project is much faster.
+fills in the index's position encoding.
+
+The project itself is mounted read-only at `/source`; `/workspace` is an
+overlay on top of it, so whatever an indexer or build tool writes into the
+project (build directories, lockfiles, an inferred `tsconfig.json`) stays in
+the overlay and is discarded with the container. Everything else goes to
+`/cache` or `/output`. `/cache` persists per project, so a second run reuses
+the dependency and build caches below and is much faster.
 
 The whole run shares one deadline (`GRAPHIT_SCIP_TIMEOUT_MS`). Each tool runs in
 its own process group (a Job Object on Windows); on deadline, cancellation or
@@ -14,7 +20,7 @@ the run.
 | Family | Steps | Caches under `/cache` |
 | --- | --- | --- |
 | Go | `scip-go index` | `go`, `go-build` |
-| TypeScript | With `tsconfig.json`: `scip-typescript index`, adding `--pnpm-workspaces` or `--yarn-workspaces` when the lockfile is present. Without one: index every JS/TS file through a generated `graphit-tsconfig.json` in `/cache` (a file already there is used as is). | `npm`, `corepack` |
+| TypeScript | With `tsconfig.json`: `scip-typescript index`, adding `--pnpm-workspaces` or `--yarn-workspaces` when the lockfile is present. Without one: `scip-typescript index --infer-tsconfig`, which writes its inferred `tsconfig.json` into the overlay. | `npm`, `corepack` |
 | Python | Create a venv once, `pip install -r requirements.txt` when present, then `scip-python index`. The version comes from `[project]` or `[tool.poetry]` in `pyproject.toml`, else `0.0.0`. | `venv`, `pip`, `npm` |
 | Java | `scip-java index` (Maven or Gradle) | `maven`, `gradle`, `java-target` |
 | Clang | Use `compile_commands.json`, else `build/compile_commands.json`, else configure CMake into `/cache/cmake-build`. With `GRAPHIT_SCIP_HOST_ROOT`, translate the database first (below). Then `scip-clang`. | `cmake-build` |
@@ -45,21 +51,17 @@ Unknown top-level index fields are dropped.
 
 ## Clang compilation databases from the host
 
-A `compile_commands.json` generated on the host holds host paths. With
+A `compile_commands.json` generated on the host holds host paths, which never
+match the container's (on Windows hosts they cannot). With
 `GRAPHIT_SCIP_HOST_ROOT` set to the project's host path, the dispatcher runs
 `graphit-filter-clang-compdb`, which writes `/cache/graphit-compile-commands.json`
 with paths under the root rewritten to `/workspace`, in `directory`, `file`,
-`arguments` and `command`. POSIX, drive-letter and UNC roots are supported;
-Windows roots match case-insensitively and accept either separator.
-
-If `/cache/graphit-allowed-files.json` exists (a JSON array of
-workspace-relative paths), only entries whose source file is listed are kept.
-On Windows hosts the listed spelling wins: the entry's file, directory and
-source references in the command are respelled to it, using full Unicode case
-folding (`STRASSE.cpp` matches `Straße.cpp`). Entries whose source is outside
-the root are kept and counted on stderr.
+`arguments` and `command`. Paths outside the root are left as they are. POSIX,
+drive-letter and UNC roots are supported; Windows roots match
+case-insensitively and accept either separator. Only the clang image reads
+this variable.
 
 ```sh
 GRAPHIT_SCIP_HOST_ROOT=/home/me/project \
-  filter-clang-compdb compile_commands.json out.json [--allowlist allowed.json]
+  filter-clang-compdb compile_commands.json out.json
 ```

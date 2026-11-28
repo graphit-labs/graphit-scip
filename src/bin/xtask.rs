@@ -80,116 +80,67 @@ fn docker_smoke() -> Result<(), String> {
     }
     let code = b"int graphit_keep(void) { return 42; }\n";
     fs::write(source.join("src/Keep.c"), code).map_err(|_| "fixture write")?;
-    fs::write(
-        source.join("src/Skip.c"),
-        b"#error THIS_EXCLUDED_SOURCE_MUST_NOT_COMPILE\n",
-    )
-    .map_err(|_| "fixture write")?;
-    let compdb=br#"[{"directory":"/synthetic/host","file":"src/Keep.c","arguments":["clang","-c","/synthetic/host/src/Keep.c"]},{"directory":"/synthetic/host","file":"src/Skip.c","arguments":["clang","-c","/synthetic/host/src/Skip.c"]}]"#;
+    let compdb = br#"[{"directory":"/synthetic/host","file":"src/Keep.c","arguments":["clang","-c","/synthetic/host/src/Keep.c"]}]"#;
     fs::write(source.join("compile_commands.json"), compdb).map_err(|_| "fixture write")?;
-    fs::write(
-        cache.join("graphit-allowed-files.json"),
-        br#"["src/Keep.c"]"#,
-    )
-    .map_err(|_| "fixture write")?;
-    let index_fixture = |root: &str, cache: &Path, output: &Path, overlay: bool| {
-        let (uid, gid) = fixture_identity(&source)?;
-        let overlay_root = scratch.path().join("overlay");
-        fs::create_dir_all(&overlay_root).map_err(|_| "overlay fixture directory")?;
-        let mut command = Command::new("docker");
-        command
-            .args(["run", "--rm", "--platform", "linux/amd64", "--mount"])
-            .arg(format!(
-                "type=bind,src={},dst={},readonly",
-                source.display(),
-                if overlay { "/source" } else { "/workspace" }
-            ))
-            .arg("--mount")
-            .arg(format!("type=bind,src={},dst=/cache", cache.display()))
-            .arg("--mount")
-            .arg(format!("type=bind,src={},dst=/output", output.display()))
-            .args([
-                "-e",
-                &format!("GRAPHIT_SCIP_UID={uid}"),
-                "-e",
-                &format!("GRAPHIT_SCIP_GID={gid}"),
-                "-e",
-                &format!("GRAPHIT_SCIP_HOST_ROOT={root}"),
-            ]);
-        if overlay {
-            command
-                .args([
-                    "--cap-add",
-                    "SYS_ADMIN",
-                    "--security-opt",
-                    "apparmor=unconfined",
-                    "--mount",
-                ])
-                .arg(format!(
-                    "type=bind,src={},dst=/overlay",
-                    overlay_root.display()
-                ))
-                .args(["-e", "GRAPHIT_SCIP_OVERLAY=1"]);
-        }
-        let status = command
-            .arg("graphit-scip-clang:rust-check")
-            .status()
-            .map_err(|_| "index Docker run")?;
-        if !status.success() {
-            return Err(format!("index Docker run: {status}"));
-        }
-        Ok(())
-    };
-    index_fixture("/synthetic/host", &cache, &output, true)?;
-    let index = fs::read(output.join("index.scip")).map_err(|_| "SCIP output missing")?;
-    if index.is_empty()
-        || !index
-            .windows(b"src/Keep.c".len())
-            .any(|s| s == b"src/Keep.c")
-    {
-        return Err("SCIP output does not contain selected source".into());
+    let (uid, gid) = fixture_identity(&source)?;
+    let overlay = scratch.path().join("overlay");
+    fs::create_dir_all(&overlay).map_err(|_| "overlay fixture directory")?;
+    let status = Command::new("docker")
+        .args(["run", "--rm", "--platform", "linux/amd64"])
+        .args([
+            "--cap-add",
+            "SYS_ADMIN",
+            "--security-opt",
+            "apparmor=unconfined",
+        ])
+        .arg("--mount")
+        .arg(format!(
+            "type=bind,src={},dst=/source,readonly",
+            source.display()
+        ))
+        .arg("--mount")
+        .arg(format!("type=bind,src={},dst=/overlay", overlay.display()))
+        .arg("--mount")
+        .arg(format!("type=bind,src={},dst=/cache", cache.display()))
+        .arg("--mount")
+        .arg(format!("type=bind,src={},dst=/output", output.display()))
+        .args([
+            "-e",
+            "GRAPHIT_SCIP_OVERLAY=1",
+            "-e",
+            &format!("GRAPHIT_SCIP_UID={uid}"),
+            "-e",
+            &format!("GRAPHIT_SCIP_GID={gid}"),
+            "-e",
+            "GRAPHIT_SCIP_HOST_ROOT=/synthetic/host",
+            "graphit-scip-clang:rust-check",
+        ])
+        .status()
+        .map_err(|_| "index Docker run")?;
+    if !status.success() {
+        return Err(format!("index Docker run: {status}"));
     }
-    let transformed = fs::read(cache.join("graphit-compile-commands.json"))
-        .map_err(|_| "derived database missing")?;
-    if !transformed
+    let index = fs::read(output.join("index.scip")).map_err(|_| "SCIP output missing")?;
+    if !index
+        .windows(b"src/Keep.c".len())
+        .any(|s| s == b"src/Keep.c")
+    {
+        return Err("SCIP output does not contain the source".into());
+    }
+    let translated = fs::read(cache.join("graphit-compile-commands.json"))
+        .map_err(|_| "translated database missing")?;
+    if !translated
         .windows(b"/workspace/src/Keep.c".len())
         .any(|s| s == b"/workspace/src/Keep.c")
-        || transformed.windows(b"Skip.c".len()).any(|s| s == b"Skip.c")
     {
-        return Err("derived database selection failed".into());
+        return Err("compilation database translation failed".into());
     }
     if fs::read(source.join("src/Keep.c")).map_err(|_| "source read")? != code
         || fs::read(source.join("compile_commands.json")).map_err(|_| "source read")? != compdb
     {
         return Err("source changed".into());
     }
-    let unicode_code = b"int graphit_unicode(void) { return 42; }\n";
-    let unicode_compdb =
-        r#"[{"directory":"C:\\Work","file":"STRASSE.cpp","command":"clang -c straße.cpp"}]"#;
-    let unicode_cache = scratch.path().join("unicode-cache");
-    let unicode_output = scratch.path().join("unicode-output");
-    fs::create_dir(&unicode_cache).map_err(|_| "fixture directory")?;
-    fs::create_dir(&unicode_output).map_err(|_| "fixture directory")?;
-    fs::write(source.join("Straße.cpp"), unicode_code).map_err(|_| "fixture write")?;
-    fs::write(source.join("compile_commands.json"), unicode_compdb).map_err(|_| "fixture write")?;
-    fs::write(
-        unicode_cache.join("graphit-allowed-files.json"),
-        r#"["Straße.cpp"]"#,
-    )
-    .map_err(|_| "fixture write")?;
-    index_fixture(r"C:\Work", &unicode_cache, &unicode_output, false)?;
-    let index = fs::read(unicode_output.join("index.scip")).map_err(|_| "SCIP output missing")?;
-    let name = "Straße.cpp".as_bytes();
-    if !index.windows(name.len()).any(|bytes| bytes == name) {
-        return Err("SCIP output does not contain canonical Unicode source".into());
-    }
-    if fs::read(source.join("Straße.cpp")).map_err(|_| "source read")? != unicode_code
-        || fs::read(source.join("compile_commands.json")).map_err(|_| "source read")?
-            != unicode_compdb.as_bytes()
-    {
-        return Err("Unicode source changed".into());
-    }
-    println!("clang image: filtered compilation database indexed; source unchanged");
+    println!("clang image: host compilation database translated and indexed; source unchanged");
     entrypoint_errors(&source)?;
     dispatcher_image_protocol(scratch.path(), &source)?;
     Ok(())
