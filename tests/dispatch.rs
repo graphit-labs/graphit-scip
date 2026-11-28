@@ -72,7 +72,7 @@ impl Fixture {
             .unwrap();
         // macOS temp_dir may use /var while subprocess cwd resolves /private/var.
         let root = fs::canonicalize(temp.path()).unwrap();
-        for name in ["workspace", "cache", "output", "bin"] {
+        for name in ["workspace", "cache", "project", "output", "bin"] {
             fs::create_dir(root.join(name)).unwrap();
         }
         fs::write(root.join("bin/.fixture-root"), "").unwrap();
@@ -80,6 +80,7 @@ impl Fixture {
             family,
             workspace: root.join("workspace"),
             cache: root.join("cache"),
+            project: root.join("project"),
             output: root.join("output/index.scip"),
             path: root.join("bin").into_os_string(),
             host_root: None,
@@ -200,6 +201,58 @@ fn all_ten_journeys_execute_real_tools_with_isolated_paths() {
                     .contains(f.root.to_str().unwrap())
             );
         }
+    }
+}
+
+#[test]
+fn project_state_is_kept_apart_from_shared_download_caches() {
+    let under = |value: &Value, root: &Path| Path::new(value.as_str().unwrap()).starts_with(root);
+    for family in [
+        Family::Python,
+        Family::Java,
+        Family::Clang,
+        Family::Rust,
+        Family::Ruby,
+    ] {
+        let f = Fixture::new(family);
+        f.input("requirements.txt", "fixture");
+        f.input("CMakeLists.txt", "");
+        f.input("Gemfile", "");
+        f.run().unwrap();
+        let (cache, project) = (&f.settings.cache, &f.settings.project);
+        let calls = f.calls();
+        let last = calls.last().unwrap();
+        let argument = |prefix: &str| {
+            calls
+                .iter()
+                .flat_map(args)
+                .find_map(|argument| argument.strip_prefix(prefix))
+                .map(|path| Path::new(path).starts_with(project))
+        };
+        match family {
+            Family::Python => {
+                assert!(Path::new(args(&calls[0])[2]).starts_with(project));
+                assert!(under(&last["env"]["PIP_CACHE_DIR"], cache));
+            }
+            Family::Java => {
+                assert_eq!(argument("--targetroot="), Some(true));
+                assert!(under(&last["env"]["GRADLE_USER_HOME"], cache));
+            }
+            Family::Clang => {
+                assert!(Path::new(args(&calls[0])[3]).starts_with(project));
+                assert_eq!(argument("--compdb-path="), Some(true));
+            }
+            Family::Rust => {
+                assert!(under(&last["env"]["CARGO_TARGET_DIR"], project));
+                assert!(under(&last["env"]["CARGO_HOME"], cache));
+            }
+            _ => {
+                assert!(under(&last["env"]["BUNDLE_GEMFILE"], project));
+                assert!(under(&last["env"]["BUNDLE_APP_CONFIG"], project));
+                assert!(under(&last["env"]["BUNDLE_PATH"], cache));
+            }
+        }
+        assert!(!cache.join("venv").exists() && !cache.join("scip-ruby.Gemfile").exists());
     }
 }
 
@@ -495,7 +548,7 @@ fn ruby_nil_metadata_sorbet_and_dart_cache_php_inputs() {
         let last = args(calls.last().unwrap());
         assert!(last.contains(&"fixture ação \"name\"@0.0.0"));
         assert_eq!(last.last() == Some(&"."), !sorbet);
-        let gemfile = fs::read_to_string(f.settings.cache.join("scip-ruby.Gemfile")).unwrap();
+        let gemfile = fs::read_to_string(f.settings.project.join("scip-ruby.Gemfile")).unwrap();
         assert!(gemfile.contains("ENV.fetch(\"GRAPHIT_SCIP_SOURCE_GEMFILE\")"));
         assert!(!gemfile.contains(f.root.to_str().unwrap()));
     }
@@ -676,7 +729,7 @@ fn real_ruby_gemspec_and_php_vendor_api_receive_literal_paths() {
                 "-e",
                 "Bundler::Dsl.evaluate(ARGV.fetch(0), nil, {})"
             ])
-            .arg(f.settings.cache.join("scip-ruby.Gemfile"))
+            .arg(f.settings.project.join("scip-ruby.Gemfile"))
             .env(
                 "GRAPHIT_SCIP_SOURCE_GEMFILE",
                 f.settings.workspace.join("Gemfile")

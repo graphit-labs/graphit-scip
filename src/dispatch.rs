@@ -117,11 +117,23 @@ impl Control {
     }
 }
 
+/// The per-project state mount. Without it, state goes to the ephemeral overlay and is not kept.
+pub fn project_state() -> &'static Path {
+    let mounted = Path::new("/cache/project");
+    if mounted.is_dir() {
+        mounted
+    } else {
+        Path::new("/overlay/project")
+    }
+}
+
 /// One dispatch's inputs. Children get this PATH and environment; the process environment is untouched.
+/// `cache` holds download caches shared by every project; `project` holds this project's own state.
 pub struct Settings {
     pub family: Family,
     pub workspace: PathBuf,
     pub cache: PathBuf,
+    pub project: PathBuf,
     pub output: PathBuf,
     pub path: OsString,
     pub host_root: Option<OsString>,
@@ -136,6 +148,7 @@ impl Settings {
             family: Family::parse(&family)?,
             workspace: "/workspace".into(),
             cache: "/cache".into(),
+            project: project_state().into(),
             output: "/output/index.scip".into(),
             path: std::env::var_os("PATH").unwrap_or_default(),
             host_root: std::env::var_os("GRAPHIT_SCIP_HOST_ROOT").filter(|root| !root.is_empty()),
@@ -302,7 +315,7 @@ pub fn run(settings: &Settings, control: &Control) -> Result<(), Error> {
             let version = python_version(workspace)?;
             runner.cache_env("npm_config_cache", "npm");
             runner.cache_env("PIP_CACHE_DIR", "pip");
-            let venv = settings.cache.join("venv");
+            let venv = settings.project.join("venv");
             let bin = venv.join(if cfg!(windows) { "Scripts" } else { "bin" });
             if !bin
                 .join(if cfg!(windows) {
@@ -346,7 +359,7 @@ pub fn run(settings: &Settings, control: &Control) -> Result<(), Error> {
             command
                 .arg("index")
                 .arg(flag("--output=", output))
-                .arg(flag("--targetroot=", &settings.cache.join("java-target")));
+                .arg(flag("--targetroot=", &settings.project.join("java-target")));
             runner.run(command)?;
         }
         Family::Clang => {
@@ -358,16 +371,16 @@ pub fn run(settings: &Settings, control: &Control) -> Result<(), Error> {
                 let mut command = runner.command("cmake");
                 command
                     .args(["-S", ".", "-B"])
-                    .arg(settings.cache.join("cmake-build"))
+                    .arg(settings.project.join("cmake-build"))
                     .arg("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON");
                 runner.run(command)?;
-                settings.cache.join("cmake-build/compile_commands.json")
+                settings.project.join("cmake-build/compile_commands.json")
             } else {
                 return Err(Error::Input);
             };
             let compdb = if let Some(root) = &settings.host_root {
                 runner.env("GRAPHIT_SCIP_HOST_ROOT", root);
-                let translated = settings.cache.join("graphit-compile-commands.json");
+                let translated = settings.project.join("graphit-compile-commands.json");
                 let mut command = runner.command("graphit-filter-clang-compdb");
                 command.arg(&compdb).arg(&translated);
                 runner.run(command)?;
@@ -432,7 +445,7 @@ pub fn run(settings: &Settings, control: &Control) -> Result<(), Error> {
         }
         Family::Rust => {
             runner.cache_env("CARGO_HOME", "cargo");
-            runner.cache_env("CARGO_TARGET_DIR", "target");
+            runner.env("CARGO_TARGET_DIR", settings.project.join("target"));
             runner.env("RUSTUP_HOME", "/usr/local/rustup");
             let mut command = runner.command("rust-analyzer");
             command.args(["scip", ".", "--output"]).arg(output);
@@ -440,9 +453,9 @@ pub fn run(settings: &Settings, control: &Control) -> Result<(), Error> {
         }
         Family::Ruby => {
             runner.cache_env("BUNDLE_PATH", "bundle");
-            runner.cache_env("BUNDLE_APP_CONFIG", "bundle-config");
-            // A cache-owned Gemfile adds scip-ruby to the project's own bundle.
-            let gemfile = settings.cache.join("scip-ruby.Gemfile");
+            runner.env("BUNDLE_APP_CONFIG", settings.project.join("bundle-config"));
+            // A project-state Gemfile, with its lock beside it, adds scip-ruby to the project's own bundle.
+            let gemfile = settings.project.join("scip-ruby.Gemfile");
             runner.env("BUNDLE_GEMFILE", &gemfile);
             let mut body = String::from("source \"https://rubygems.org\"\n");
             let source = workspace.join("Gemfile");

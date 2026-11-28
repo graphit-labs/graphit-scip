@@ -32,6 +32,7 @@ struct Fixture<'a> {
     family: &'a str,
     source: &'a Path,
     cache: &'a Path,
+    project: &'a Path,
     output: &'a Path,
 }
 impl Fixture<'_> {
@@ -42,6 +43,7 @@ impl Fixture<'_> {
         for (path, target) in [
             (self.source, if prepare { "/workspace" } else { "/source" }),
             (self.cache, "/cache"),
+            (self.project, "/cache/project"),
             (self.output, "/output"),
         ] {
             let readonly = if path == self.source && !prepare {
@@ -168,11 +170,13 @@ fn smoke(image: &str, family: &str, corpus: Option<(&str, &str)>) -> Result<(), 
     let scratch = super::scratch()?;
     let source = scratch.path().join("source");
     let cache = scratch.path().join("cache");
+    let project = scratch.path().join("project");
     let output = scratch.path().join("output");
     for path in [
         &source,
         &cache.join("home"),
         &cache.join("composer"),
+        &project,
         &output,
     ] {
         fs::create_dir_all(path).map_err(|e| e.to_string())?;
@@ -191,6 +195,7 @@ fn smoke(image: &str, family: &str, corpus: Option<(&str, &str)>) -> Result<(), 
         family,
         source: &source,
         cache: &cache,
+        project: &project,
         output: &output,
     };
     fixture.prepare()?;
@@ -206,6 +211,23 @@ fn smoke(image: &str, family: &str, corpus: Option<(&str, &str)>) -> Result<(), 
         || fs::read(source.join(expected)).map_err(|e| e.to_string())? != original
     {
         return Err("source/cache contract violated".into());
+    }
+    // Project state persists in its own mount and never lands in the shared cache.
+    let state = [
+        "venv",
+        "java-target",
+        "target",
+        "scip-ruby.Gemfile",
+        "bundle-config",
+    ];
+    if state.iter().any(|name| cache.join(name).exists())
+        || (["python", "rust", "ruby"].contains(&family)
+            && fs::read_dir(&project)
+                .map_err(|e| e.to_string())?
+                .next()
+                .is_none())
+    {
+        return Err("project state escaped its mount or was not kept".into());
     }
     // Configuration/deadline behavior is shared across the .NET corpus.
     if corpus.is_none_or(|(name, _)| name == "csharp") {
@@ -230,8 +252,9 @@ fn dotnet_failure(image: &str) -> Result<(), String> {
     let scratch = super::scratch()?;
     let source = scratch.path().join("source");
     let cache = scratch.path().join("cache");
+    let project = scratch.path().join("project");
     let output = scratch.path().join("output");
-    for path in [&source, &cache.join("home"), &output] {
+    for path in [&source, &cache.join("home"), &project, &output] {
         fs::create_dir_all(path).map_err(|e| e.to_string())?;
     }
     write(
@@ -244,6 +267,7 @@ fn dotnet_failure(image: &str) -> Result<(), String> {
         family: "dotnet",
         source: &source,
         cache: &cache,
+        project: &project,
         output: &output,
     };
     let status = fixture

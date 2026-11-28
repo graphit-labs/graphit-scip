@@ -28,14 +28,17 @@ the rest are also published for linux/arm64. Tags: `MAJOR.MINOR.PATCH`,
 
 The caller passes the project and gets back `index.scip`. The project is
 read-only to the image: every write (build output, dependency installs,
-generated configuration) lands in a writable layer on top of it, and caches
-that make the next run faster live in `/cache`.
+generated configuration) lands in a writable layer on top of it. Download
+caches that make the next run faster live in `/cache`, and the project's own
+build state (a venv, a build directory, a target directory) lives in
+`/cache/project`.
 
 | Mount / variable | Meaning |
 | --- | --- |
 | `/source` (read-only) + `/overlay` (empty, e.g. tmpfs) with `GRAPHIT_SCIP_OVERLAY=1` | The entrypoint mounts an OverlayFS of `/source` at `/workspace`; writes go to `/overlay` and never reach the project. Needs `--cap-add=SYS_ADMIN --security-opt=apparmor=unconfined`. |
 | `/workspace` | Alternatively, a writable layer the caller prepared over the project (for example its own overlay), never the project itself. |
-| `/cache` | Persistent, one per project, so reindexing reuses dependency and build caches; `HOME`, `TMPDIR` and the XDG dirs live here too. |
+| `/cache` | Persistent download caches (modules, packages, registries), safe to share between projects of one family; `HOME`, `TMPDIR` and the XDG dirs live here too. |
+| `/cache/project` | Optional, persistent, one per project (and version): that project's build state, so reindexing is incremental. Without it, the state goes to `/overlay/project` and is discarded with the container. |
 | `/output` | Receives `index.scip`. |
 | `GRAPHIT_SCIP_UID`, `GRAPHIT_SCIP_GID` | Numeric user the indexer runs as. |
 | `GRAPHIT_SCIP_OWNER=output-mount` | Instead of UID/GID: run as the owner of `/output` (used for Windows hosts). |
@@ -47,6 +50,7 @@ that make the next run faster live in `/cache`.
 docker run --rm --cap-add=SYS_ADMIN --security-opt=apparmor=unconfined \
   --mount "type=bind,src=$PWD,dst=/source,readonly" --tmpfs /overlay \
   --mount "type=bind,src=$HOME/.cache/scip-go,dst=/cache" \
+  --mount "type=bind,src=$PWD/.scip-state,dst=/cache/project" \
   --mount "type=bind,src=$PWD/.scip,dst=/output" \
   -e GRAPHIT_SCIP_OVERLAY=1 -e GRAPHIT_SCIP_UID="$(id -u)" -e GRAPHIT_SCIP_GID="$(id -g)" \
   ghcr.io/graphit-labs/graphit-scip-go:v1
@@ -62,7 +66,7 @@ found; any other code is the upstream indexer's (`128 + signal` for signals).
 The images are built from this crate:
 
 - `scip-entrypoint` (installed as `graphit-scip-index`, the image entrypoint):
-  mounts the overlay, prepares `/cache` and `/output`, then drops privileges with
+  mounts the overlay, prepares `/cache`, the project state and `/output`, then drops privileges with
   `setpriv` and execs `/usr/local/bin/graphit-scip-run`. A custom image can reuse
   it with its own `graphit-scip-run`.
 - `scip-run` (`graphit-scip-run`): runs the indexer for `GRAPHIT_SCIP_FAMILY`

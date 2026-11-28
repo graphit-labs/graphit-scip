@@ -1,5 +1,6 @@
 //! Container entrypoint: optionally mounts a writable overlay of /source at /workspace,
-//! prepares the cache and output directories, then runs `graphit-scip-run` as the host user.
+//! prepares the cache, project-state and output directories, then runs `graphit-scip-run`
+//! as the host user.
 
 /// The identity to run as: `/output`'s owner with `GRAPHIT_SCIP_OWNER=output-mount`,
 /// otherwise `GRAPHIT_SCIP_UID` and `GRAPHIT_SCIP_GID`.
@@ -29,6 +30,7 @@ fn run() -> Result<(), String> {
     use std::{
         env, fs,
         os::unix::{fs::chown, process::CommandExt},
+        path::Path,
         process::Command,
     };
 
@@ -50,14 +52,17 @@ fn run() -> Result<(), String> {
             return Err(format!("mount overlay failed: {status}"));
         }
     }
+    let project = graphit_scip_tools::dispatch::project_state();
     for directory in [
-        "/cache/home",
-        "/cache/tmp",
-        "/cache/xdg-cache",
-        "/cache/xdg-config",
-        "/output",
+        Path::new("/cache/home"),
+        Path::new("/cache/tmp"),
+        Path::new("/cache/xdg-cache"),
+        Path::new("/cache/xdg-config"),
+        project,
+        Path::new("/output"),
     ] {
-        fs::create_dir_all(directory).map_err(|e| format!("create {directory}: {e}"))?;
+        fs::create_dir_all(directory)
+            .map_err(|e| format!("create {}: {e}", directory.display()))?;
         // Docker Desktop bind mounts can reject chown while already mapping the identity.
         let _ = chown(directory, Some(uid), Some(gid));
     }

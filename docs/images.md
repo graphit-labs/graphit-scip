@@ -36,7 +36,7 @@ under `/opt/vendor-licenses`.
 | --- | --- | --- |
 | `cargo run --locked --offline --target host-tuple --bin xtask -- check` | fmt, clippy and the test suite (the dispatcher runs against a compiled fake indexer) | Rust only |
 | `cargo run --locked --bin xtask -- docker-smoke` | builds the clang image and checks host-database translation through the overlay (the read-only source stays unchanged), entrypoint errors, exit codes, deadline and SIGTERM | Docker |
-| `cargo run --locked --bin xtask -- images-smoke [family [image]]` | builds each other image (or uses `image`), indexes a small project twice from a read-only `/source` with the overlay and a shared `/cache` and checks the result with `scip print` and `scip lint`; `.NET` also runs the C#/VB corpus in `tests/fixtures/vendor-dotnet` | Docker, `scip` CLI, network for dependencies |
+| `cargo run --locked --bin xtask -- images-smoke [family [image]]` | builds each other image (or uses `image`), indexes a small project twice from a read-only `/source` with the overlay, a shared `/cache` and a per-project `/cache/project`, checks that project state stays out of `/cache`, and checks the result with `scip print` and `scip lint`; `.NET` also runs the C#/VB corpus in `tests/fixtures/vendor-dotnet` | Docker, `scip` CLI, network for dependencies |
 | `cargo test --test dispatch -- --ignored` | runs the Ruby and PHP API calls against the real interpreters | Linux with Ruby/Bundler and PHP |
 
 ## Releasing
