@@ -74,8 +74,9 @@ fn docker_smoke() -> Result<(), String> {
     let scratch = scratch()?;
     let source = scratch.path().join("source");
     let cache = scratch.path().join("cache");
+    let project = scratch.path().join("project");
     let output = scratch.path().join("output");
-    for path in [&source.join("src"), &cache, &output] {
+    for path in [&source.join("src"), &cache, &project, &output] {
         fs::create_dir_all(path).map_err(|_| "cannot create smoke fixture")?;
     }
     let code = b"int graphit_keep(void) { return 42; }\n";
@@ -83,8 +84,6 @@ fn docker_smoke() -> Result<(), String> {
     let compdb = br#"[{"directory":"/synthetic/host","file":"src/Keep.c","arguments":["clang","-c","/synthetic/host/src/Keep.c"]}]"#;
     fs::write(source.join("compile_commands.json"), compdb).map_err(|_| "fixture write")?;
     let (uid, gid) = fixture_identity(&source)?;
-    let overlay = scratch.path().join("overlay");
-    fs::create_dir_all(&overlay).map_err(|_| "overlay fixture directory")?;
     let status = Command::new("docker")
         .args(["run", "--rm", "--platform", "linux/amd64"])
         .args([
@@ -98,10 +97,14 @@ fn docker_smoke() -> Result<(), String> {
             "type=bind,src={},dst=/source,readonly",
             source.display()
         ))
-        .arg("--mount")
-        .arg(format!("type=bind,src={},dst=/overlay", overlay.display()))
+        .args(["--tmpfs", "/overlay:rw,nosuid,nodev,size=1g,mode=1777"])
         .arg("--mount")
         .arg(format!("type=bind,src={},dst=/cache", cache.display()))
+        .arg("--mount")
+        .arg(format!(
+            "type=bind,src={},dst=/cache/project",
+            project.display()
+        ))
         .arg("--mount")
         .arg(format!("type=bind,src={},dst=/output", output.display()))
         .args([
@@ -127,7 +130,11 @@ fn docker_smoke() -> Result<(), String> {
     {
         return Err("SCIP output does not contain the source".into());
     }
-    let translated = fs::read(cache.join("graphit-compile-commands.json"))
+    // The translated database is project state: it lives in /cache/project, never in /cache.
+    if cache.join("graphit-compile-commands.json").exists() {
+        return Err("translated database escaped into the shared cache".into());
+    }
+    let translated = fs::read(project.join("graphit-compile-commands.json"))
         .map_err(|_| "translated database missing")?;
     if !translated
         .windows(b"/workspace/src/Keep.c".len())
