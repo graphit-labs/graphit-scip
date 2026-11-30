@@ -166,6 +166,25 @@ fn index_check(index: &Path, expected: &str) -> Result<(), String> {
     checked(Command::new("scip").arg("lint").arg(index))
 }
 
+/// Each path with its file contents (`None` for directories), in walk order.
+type Tree = Vec<(std::path::PathBuf, Option<Vec<u8>>)>;
+/// Everything below `root`.
+fn tree(root: &Path) -> Result<Tree, String> {
+    walkdir::WalkDir::new(root)
+        .sort_by_file_name()
+        .into_iter()
+        .map(|entry| {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let contents = if entry.file_type().is_file() {
+                Some(fs::read(entry.path()).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            Ok((entry.into_path(), contents))
+        })
+        .collect()
+}
+
 fn smoke(image: &str, family: &str, corpus: Option<(&str, &str)>) -> Result<(), String> {
     let scratch = super::scratch()?;
     let source = scratch.path().join("source");
@@ -199,8 +218,8 @@ fn smoke(image: &str, family: &str, corpus: Option<(&str, &str)>) -> Result<(), 
         output: &output,
     };
     fixture.prepare()?;
-    // Original fixture sources remain untouched; generated restore inputs are disposable.
-    let original = fs::read(source.join(expected)).map_err(|e| e.to_string())?;
+    // The prepared tree (fixture plus restore output) must come back byte for byte.
+    let original = tree(&source)?;
     let index = output.join("index.scip");
     fixture.invoke(family, "240000", 0)?;
     index_check(&index, expected)?;
@@ -208,7 +227,7 @@ fn smoke(image: &str, family: &str, corpus: Option<(&str, &str)>) -> Result<(), 
     fixture.invoke(family, "240000", 0)?;
     index_check(&index, expected)?;
     if fs::read(cache.join("reuse-marker")).map_err(|e| e.to_string())? != b"retained"
-        || fs::read(source.join(expected)).map_err(|e| e.to_string())? != original
+        || tree(&source)? != original
     {
         return Err("source/cache contract violated".into());
     }
