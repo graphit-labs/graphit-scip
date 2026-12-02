@@ -31,6 +31,8 @@ pub(super) fn normalize(path: &Path, family: Family, control: &Control) -> Resul
     let mut temporary = tempfile::NamedTempFile::new_in(path.parent().ok_or(Error::Config)?)
         .map_err(|_| Error::Io)?;
     rewrite(&mut input, temporary.as_file_mut(), family, control)?;
+    // Windows cannot replace a file that is still open.
+    drop(input);
     temporary.persist(path).map_err(|_| Error::Io)?;
     Ok(())
 }
