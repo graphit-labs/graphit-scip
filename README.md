@@ -35,13 +35,12 @@ build state (a venv, a build directory, a target directory) lives in
 
 | Mount / variable | Meaning |
 | --- | --- |
-| `/source` (read-only) + `/overlay` (empty, e.g. tmpfs) with `GRAPHIT_SCIP_OVERLAY=1` | The entrypoint mounts an OverlayFS of `/source` at `/workspace`; writes go to `/overlay` and never reach the project. Mounting needs root in the container plus `--cap-add=SYS_ADMIN --security-opt=apparmor=unconfined`. |
-| `/source` (read-only) + `/workspace` (empty, writable, e.g. tmpfs) with `GRAPHIT_SCIP_WORKSPACE=copy` | The entrypoint copies `/source` (without its top-level `.git`) into `/workspace`. Needs no privilege: run as any user, with `--cap-drop=ALL --security-opt=no-new-privileges --read-only --network=none` and tmpfs `/workspace`, `/cache` and `/tmp`. Build state then lives in `/cache/project` for the run only. |
+| `/source` (read-only) + `/overlay` (empty, e.g. tmpfs) with `GRAPHIT_SCIP_OVERLAY=1` | The entrypoint mounts an OverlayFS of `/source` at `/workspace`; writes go to `/overlay` and never reach the project. Needs `--cap-add=SYS_ADMIN --security-opt=apparmor=unconfined`. |
 | `/workspace` | Alternatively, a writable layer the caller prepared over the project (for example its own overlay), never the project itself. |
 | `/cache` | Persistent download caches (modules, packages, registries), safe to share between projects of one family; `HOME`, `TMPDIR` and the XDG dirs live here too. |
 | `/cache/project` | Optional, persistent, one per project (and version): that project's build state, so reindexing is incremental. Without it, the state goes to `/overlay/project` and is discarded with the container. |
 | `/output` | Receives `index.scip`. |
-| `GRAPHIT_SCIP_UID`, `GRAPHIT_SCIP_GID` | Numeric user the indexer runs as (the entrypoint, as root, switches to it). Without them and `GRAPHIT_SCIP_OWNER`, the indexer runs as the container's own user (`--user`). |
+| `GRAPHIT_SCIP_UID`, `GRAPHIT_SCIP_GID` | Numeric user the indexer runs as. |
 | `GRAPHIT_SCIP_OWNER=output-mount` | Instead of UID/GID: run as the owner of `/output` (used for Windows hosts). |
 | `GRAPHIT_SCIP_TIMEOUT_MS` | Optional deadline for the whole run. |
 | `GRAPHIT_SCIP_HOST_ROOT` | Clang only: the project's path as the host sees it, so absolute host paths in `compile_commands.json` are translated to `/workspace`. Other families ignore it. |
@@ -55,18 +54,6 @@ docker run --rm --cap-add=SYS_ADMIN --security-opt=apparmor=unconfined \
   --mount "type=bind,src=$PWD/.scip,dst=/output" \
   -e GRAPHIT_SCIP_OVERLAY=1 -e GRAPHIT_SCIP_UID="$(id -u)" -e GRAPHIT_SCIP_GID="$(id -g)" \
   ghcr.io/graphit-labs/graphit-scip-go:v1
-```
-
-Graphit's indexing workers run repository code this way, in gVisor or a rootless Docker
-daemon:
-
-```sh
-docker run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges --read-only \
-  --user 65534:65534 --memory=4g --memory-swap=4g --cpus=2 --pids-limit=1024 \
-  --mount "type=bind,src=$PWD,dst=/source,readonly" --mount "type=bind,src=$PWD/.scip,dst=/output" \
-  --tmpfs /workspace:rw,exec,nosuid,nodev,size=4g,mode=1777 \
-  --tmpfs /cache:rw,exec,nosuid,nodev,size=4g,mode=1777 --tmpfs /tmp:rw,size=256m,mode=1777 \
-  -e GRAPHIT_SCIP_WORKSPACE=copy ghcr.io/graphit-labs/graphit-scip-go:v1
 ```
 
 Exit codes: `0` success with a nonempty index; `1` I/O failure or missing/empty
