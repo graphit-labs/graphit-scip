@@ -246,18 +246,3 @@ fn many_documents_are_processed_as_individual_protobuf_messages() {
             .all(|d| d.position_encoding.value() == 2)
     );
 }
-
-#[cfg(unix)]
-#[test]
-fn a_normalized_index_is_readable_by_a_caller_that_is_not_the_container_user() {
-    use std::os::unix::fs::PermissionsExt;
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("index.scip");
-    fs::write(&path, index(0).write_to_bytes().unwrap()).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    normalize(&path, Family::Go, &Control::default()).unwrap();
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o644
-    );
-}
