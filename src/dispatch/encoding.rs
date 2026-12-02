@@ -31,6 +31,16 @@ pub(super) fn normalize(path: &Path, family: Family, control: &Control) -> Resul
     let mut temporary = tempfile::NamedTempFile::new_in(path.parent().ok_or(Error::Config)?)
         .map_err(|_| Error::Io)?;
     rewrite(&mut input, temporary.as_file_mut(), family, control)?;
+    // Readable by the caller even when the container's user is not the caller's (a sandbox
+    // runs the indexer as an unprivileged user); the output directory is the caller's own.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))
+            .map_err(|_| Error::Io)?;
+    }
     temporary.persist(path).map_err(|_| Error::Io)?;
     Ok(())
 }
