@@ -117,13 +117,51 @@ impl Control {
     }
 }
 
-/// The per-project state mount. Without it, state goes to the ephemeral overlay and is not kept.
-pub fn project_state() -> &'static Path {
-    let mounted = Path::new("/cache/project");
-    if mounted.is_dir() {
-        mounted
-    } else {
-        Path::new("/overlay/project")
+/// Where a run reads and writes. Each directory comes from its `GRAPHIT_SCIP_*_DIR`
+/// variable, as an absolute path, and defaults to the container's mount point.
+pub struct Layout {
+    /// The project, never written: `GRAPHIT_SCIP_SOURCE_DIR`, default `/source`.
+    pub source: PathBuf,
+    /// The writable tree the indexer runs in: `GRAPHIT_SCIP_WORKSPACE_DIR`, default `/workspace`.
+    pub workspace: PathBuf,
+    /// Download caches shared across projects: `GRAPHIT_SCIP_CACHE_DIR`, default `/cache`.
+    pub cache: PathBuf,
+    /// This project's build state: `GRAPHIT_SCIP_PROJECT_DIR`, default `<cache>/project` when
+    /// that directory exists (or `copy` prepares the workspace), else `/overlay/project`.
+    pub project: PathBuf,
+    /// Receives `index.scip`: `GRAPHIT_SCIP_OUTPUT_DIR`, default `/output`.
+    pub output: PathBuf,
+}
+impl Layout {
+    /// `copy`: the workspace is a copy of the source, with no overlay to keep build state.
+    pub fn from_env(copy: bool) -> Result<Self, Error> {
+        let directory = |name: &str, default: &str| -> Result<PathBuf, Error> {
+            match std::env::var_os(name) {
+                None => Ok(default.into()),
+                Some(value) => {
+                    let path = PathBuf::from(value);
+                    if path.is_absolute() {
+                        Ok(path)
+                    } else {
+                        Err(Error::Config)
+                    }
+                }
+            }
+        };
+        let cache = directory("GRAPHIT_SCIP_CACHE_DIR", "/cache")?;
+        let shared = cache.join("project");
+        let project = match std::env::var_os("GRAPHIT_SCIP_PROJECT_DIR") {
+            Some(_) => directory("GRAPHIT_SCIP_PROJECT_DIR", "")?,
+            None if copy || shared.is_dir() => shared,
+            None => "/overlay/project".into(),
+        };
+        Ok(Self {
+            source: directory("GRAPHIT_SCIP_SOURCE_DIR", "/source")?,
+            workspace: directory("GRAPHIT_SCIP_WORKSPACE_DIR", "/workspace")?,
+            cache,
+            project,
+            output: directory("GRAPHIT_SCIP_OUTPUT_DIR", "/output")?,
+        })
     }
 }
 
@@ -141,15 +179,17 @@ pub struct Settings {
     pub php_autoload: PathBuf,
 }
 impl Settings {
-    /// The fixed container layout, with the family from `GRAPHIT_SCIP_FAMILY`.
-    pub fn container() -> Result<Self, Error> {
+    /// The layout from the environment (see [`Layout`]), with the family from
+    /// `GRAPHIT_SCIP_FAMILY`.
+    pub fn from_env() -> Result<Self, Error> {
         let family = std::env::var("GRAPHIT_SCIP_FAMILY").map_err(|_| Error::Config)?;
+        let layout = Layout::from_env(false)?;
         Ok(Self {
             family: Family::parse(&family)?,
-            workspace: "/workspace".into(),
-            cache: "/cache".into(),
-            project: project_state().into(),
-            output: "/output/index.scip".into(),
+            workspace: layout.workspace,
+            cache: layout.cache,
+            project: layout.project,
+            output: layout.output.join("index.scip"),
             path: std::env::var_os("PATH").unwrap_or_default(),
             host_root: std::env::var_os("GRAPHIT_SCIP_HOST_ROOT").filter(|root| !root.is_empty()),
             project_name: std::env::var("GRAPHIT_SCIP_PROJECT_NAME")
@@ -305,7 +345,7 @@ pub fn run(settings: &Settings, control: &Control) -> Result<(), Error> {
                     command.arg("--yarn-workspaces");
                 }
             } else {
-                // scip-typescript writes the inferred tsconfig.json into /workspace (the overlay).
+                // scip-typescript writes the inferred tsconfig.json into the workspace.
                 command.arg("--infer-tsconfig");
             }
             command.arg("--output").arg(output);
@@ -388,6 +428,7 @@ pub fn run(settings: &Settings, control: &Control) -> Result<(), Error> {
             };
             let compdb = if let Some(root) = &settings.host_root {
                 runner.env("GRAPHIT_SCIP_HOST_ROOT", root);
+                runner.env("GRAPHIT_SCIP_WORKSPACE_DIR", workspace);
                 let translated = settings.project.join("graphit-compile-commands.json");
                 let mut command = runner.command("graphit-filter-clang-compdb");
                 command.arg(&compdb).arg(&translated);

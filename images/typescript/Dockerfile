@@ -12,4 +12,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends util-linux ca-c
 RUN npm install -g @sourcegraph/scip-typescript@0.4.0 corepack && corepack enable
 ENV GRAPHIT_SCIP_FAMILY=typescript
 COPY --from=graphit-tools /out/ /usr/local/bin/
+# The image environment, for local runs that start without it (docs/local.md).
+RUN ["/usr/local/bin/graphit-scip-index", "--record-environment"]
 ENTRYPOINT ["/usr/local/bin/graphit-scip-index"]

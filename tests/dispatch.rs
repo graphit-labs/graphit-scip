@@ -772,3 +772,106 @@ fn completed_windows_jobs_do_not_consume_cleanup_notifications_while_polling() {
     );
     worker.join().unwrap();
 }
+
+/// The local invocation: the installed entrypoint, run as the current user with a cleared
+/// environment, copies the source into the workspace and runs the dispatcher beside it,
+/// with the image environment from its record.
+#[cfg(unix)]
+#[test]
+fn local_entrypoint_copies_the_source_and_restores_the_image_environment() {
+    let f = Fixture::new(Family::Go);
+    let source = f.root.join("source");
+    fs::create_dir_all(source.join(".git")).unwrap();
+    fs::write(source.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(source.join("go.mod"), "module example.com/x\n").unwrap();
+    fs::write(source.join("x.go"), "package x\n").unwrap();
+    // Install the two executables under their image names, as an image does.
+    let install = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let bin = install.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::hard_link(
+        env!("CARGO_BIN_EXE_scip-entrypoint"),
+        bin.join("graphit-scip-index"),
+    )
+    .unwrap();
+    fs::hard_link(env!("CARGO_BIN_EXE_scip-run"), bin.join("graphit-scip-run")).unwrap();
+    let record = install.path().join("share/graphit-scip/environment.json");
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    fs::write(
+        &record,
+        serde_json::to_vec(&serde_json::json!({
+            "PATH": f.root.join("bin"),
+            "GRAPHIT_SCIP_FAMILY": "go",
+            "GOTOOLCHAIN": "local",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let local = |extra: &[(&str, &str)]| {
+        Command::new(bin.join("graphit-scip-index"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GRAPHIT_SCIP_WORKSPACE", "copy")
+            .env("GRAPHIT_SCIP_SOURCE_DIR", &source)
+            .env("GRAPHIT_SCIP_WORKSPACE_DIR", &f.settings.workspace)
+            .env("GRAPHIT_SCIP_CACHE_DIR", &f.settings.cache)
+            .env("GRAPHIT_SCIP_PROJECT_DIR", &f.settings.project)
+            .env("GRAPHIT_SCIP_OUTPUT_DIR", f.root.join("output"))
+            .env("GRAPHIT_SCIP_TIMEOUT_MS", "60000")
+            .envs(extra.iter().copied())
+            .output()
+            .unwrap()
+    };
+    let run = local(&[]);
+    assert!(run.status.success(), "{run:?}");
+    let index =
+        scip::types::Index::parse_from_bytes(&fs::read(&f.settings.output).unwrap()).unwrap();
+    assert_eq!(index.documents[0].relative_path, "fixture.x");
+    let calls = f.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["tool"], "scip-go");
+    assert_eq!(
+        fs::canonicalize(calls[0]["cwd"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(&f.settings.workspace).unwrap()
+    );
+    assert_eq!(
+        Path::new(calls[0]["env"]["GOPATH"].as_str().unwrap()),
+        f.settings.cache.join("go")
+    );
+    // The record's PATH comes first, then the caller's.
+    let path = calls[0]["env"]["PATH"].as_str().unwrap();
+    assert!(
+        path.starts_with(f.root.join("bin").to_str().unwrap()),
+        "{path}"
+    );
+    assert!(path.ends_with(":/usr/bin:/bin"), "{path}");
+    assert_eq!(
+        fs::read_to_string(f.settings.workspace.join("x.go")).unwrap(),
+        "package x\n"
+    );
+    assert!(!f.settings.workspace.join(".git").exists());
+    assert!(f.settings.cache.join("home").is_dir());
+    // A second run needs an empty workspace: the caller owns a fresh copy per run.
+    let reused = local(&[]);
+    assert_eq!(reused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&reused.stderr).contains("empty directory"));
+    fs::remove_dir_all(&f.settings.workspace).unwrap();
+    // A failing indexer's code comes back to the caller, without an index.
+    f.mode("scip-go", "exit=23");
+    let failed = local(&[]);
+    assert_eq!(failed.status.code(), Some(23));
+    assert!(!f.settings.output.exists());
+    fs::remove_dir_all(&f.settings.workspace).unwrap();
+    for (key, value, message) in [
+        ("GRAPHIT_SCIP_OUTPUT_DIR", "relative", "absolute"),
+        ("GRAPHIT_SCIP_WORKSPACE", "overlay", "copy"),
+        ("GRAPHIT_SCIP_OVERLAY", "1", "exclude"),
+    ] {
+        let rejected = local(&[(key, value)]);
+        assert_eq!(rejected.status.code(), Some(1), "{key}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains(message),
+            "{key}: {rejected:?}"
+        );
+    }
+}

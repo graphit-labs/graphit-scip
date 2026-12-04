@@ -3,7 +3,8 @@
 Each `images/<family>/Dockerfile` builds the Rust tools from this crate in a
 `graphit-tools` stage, installs the upstream indexer on the language's official
 base image, sets `GRAPHIT_SCIP_FAMILY` and uses `graphit-scip-index` as the
-entrypoint. Build from the repository root:
+entrypoint, and records the image environment for local runs
+([local.md](local.md)). Build from the repository root:
 
 ```sh
 docker build -t graphit-scip-go:dev -f images/go/Dockerfile .
@@ -36,7 +37,7 @@ under `/opt/vendor-licenses`.
 | --- | --- | --- |
 | `cargo run --locked --offline --target host-tuple --bin xtask -- check` | fmt, clippy and the test suite (the dispatcher runs against a compiled fake indexer) | Rust only |
 | `cargo run --locked --bin xtask -- docker-smoke` | builds the clang image and checks host-database translation through the overlay (the read-only source stays unchanged), entrypoint errors, exit codes, deadline and SIGTERM | Docker |
-| `cargo run --locked --bin xtask -- images-smoke [family [image]]` | builds each other image (or uses `image`), indexes a small project twice from a read-only `/source` with the overlay, a shared `/cache` and a per-project `/cache/project`, checks that project state stays out of `/cache`, and checks the result with `scip print` and `scip lint`; `.NET` also runs the C#/VB corpus in `tests/fixtures/vendor-dotnet` | Docker, `scip` CLI, network for dependencies |
+| `cargo run --locked --bin xtask -- images-smoke [family [image]]` | builds each other image (or uses `image`), indexes a small project twice from a read-only `/source` with the overlay, a shared `/cache` and a per-project `/cache/project`, checks that project state stays out of `/cache`, then indexes it once more as a local run (unprivileged, `env -i`, `GRAPHIT_SCIP_WORKSPACE=copy` with every directory given by variable), and checks each result with `scip print` and `scip lint`; `.NET` also runs the C#/VB corpus in `tests/fixtures/vendor-dotnet` | Docker, `scip` CLI, network for dependencies |
 | `cargo test --test dispatch -- --ignored` | runs the Ruby and PHP API calls against the real interpreters | Linux with Ruby/Bundler and PHP |
 
 ## Releasing

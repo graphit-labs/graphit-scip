@@ -1,4 +1,5 @@
-//! Container dispatcher: index /workspace into /output/index.scip for `GRAPHIT_SCIP_FAMILY`.
+//! Dispatcher: index the workspace into `<output>/index.scip` for `GRAPHIT_SCIP_FAMILY` (see
+//! `dispatch::Layout` for the directories).
 use graphit_scip_tools::dispatch::{self, Control, Error, Settings};
 use std::{sync::atomic::Ordering, time::Duration};
 
@@ -17,7 +18,7 @@ fn execute() -> Result<(), Error> {
     let control = Control::with_timeout(timeout);
     let cancelled = control.cancelled.clone();
     ctrlc::set_handler(move || cancelled.store(true, Ordering::Relaxed)).map_err(|_| Error::Io)?;
-    dispatch::run(&Settings::container()?, &control)
+    dispatch::run(&Settings::from_env()?, &control)
 }
 
 fn main() {

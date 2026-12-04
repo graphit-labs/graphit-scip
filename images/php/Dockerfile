@@ -13,4 +13,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends util-linux ca-c
 RUN mkdir -p /opt/scip-php && COMPOSER_HOME=/opt/scip-php composer global require 'davidrjenni/scip-php:dev-main#71a5b117ec4c5dd2af302e363410e604e5df309e' --no-interaction --prefer-dist
 ENV GRAPHIT_SCIP_FAMILY=php
 COPY --from=graphit-tools /out/ /usr/local/bin/
+# The image environment, for local runs that start without it (docs/local.md).
+RUN ["/usr/local/bin/graphit-scip-index", "--record-environment"]
 ENTRYPOINT ["/usr/local/bin/graphit-scip-index"]

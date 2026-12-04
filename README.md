@@ -40,7 +40,7 @@ build state (a venv, a build directory, a target directory) lives in
 | `/cache` | Persistent download caches (modules, packages, registries), safe to share between projects of one family; `HOME`, `TMPDIR` and the XDG dirs live here too. |
 | `/cache/project` | Optional, persistent, one per project (and version): that project's build state, so reindexing is incremental. Without it, the state goes to `/overlay/project` and is discarded with the container. |
 | `/output` | Receives `index.scip`. |
-| `GRAPHIT_SCIP_UID`, `GRAPHIT_SCIP_GID` | Numeric user the indexer runs as. |
+| `GRAPHIT_SCIP_UID`, `GRAPHIT_SCIP_GID` | Numeric user the indexer runs as (the entrypoint, as root, switches to it). Without them and `GRAPHIT_SCIP_OWNER`, the indexer runs as the current user. |
 | `GRAPHIT_SCIP_OWNER=output-mount` | Instead of UID/GID: run as the owner of `/output` (used for Windows hosts). |
 | `GRAPHIT_SCIP_TIMEOUT_MS` | Optional deadline for the whole run. |
 | `GRAPHIT_SCIP_HOST_ROOT` | Clang only: the project's path as the host sees it, so absolute host paths in `compile_commands.json` are translated to `/workspace`. Other families ignore it. |
@@ -56,6 +56,14 @@ docker run --rm --cap-add=SYS_ADMIN --security-opt=apparmor=unconfined \
   ghcr.io/graphit-labs/graphit-scip-go:v1
 ```
 
+Without Docker, mounts or privileges, run the same entrypoint as a plain
+executable with `GRAPHIT_SCIP_WORKSPACE=copy` and the directories in
+`GRAPHIT_SCIP_{SOURCE,WORKSPACE,CACHE,PROJECT,OUTPUT}_DIR`: it copies the
+source into the workspace and indexes as the current user. Graphit Code does
+this for a family's local command (`ast.scip.<family>.command`), for example
+in an ECS Fargate worker built from these images. See
+[docs/local.md](docs/local.md) for the contract and the worker image recipe.
+
 Exit codes: `0` success with a nonempty index; `1` I/O failure or missing/empty
 output; `2` invalid configuration or missing project input; `124` deadline;
 `130` cancelled (SIGINT/SIGTERM/SIGHUP); `126`/`127` indexer not executable/not
@@ -66,9 +74,11 @@ found; any other code is the upstream indexer's (`128 + signal` for signals).
 The images are built from this crate:
 
 - `scip-entrypoint` (installed as `graphit-scip-index`, the image entrypoint):
-  mounts the overlay, prepares `/cache`, the project state and `/output`, then drops privileges with
-  `setpriv` and execs `/usr/local/bin/graphit-scip-run`. A custom image can reuse
-  it with its own `graphit-scip-run`.
+  mounts the overlay (or copies the source), prepares the cache, the project
+  state and the output, then drops privileges with `setpriv` when a UID/GID is
+  given and execs the `graphit-scip-run` installed beside it, with the image
+  environment recorded at build time (`--record-environment`). A custom image
+  can reuse it with its own `graphit-scip-run`.
 - `scip-run` (`graphit-scip-run`): runs the indexer for `GRAPHIT_SCIP_FAMILY`
   (set by each image) and fills in the index's position encoding. See
   [docs/indexing.md](docs/indexing.md).

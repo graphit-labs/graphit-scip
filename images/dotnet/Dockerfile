@@ -53,4 +53,6 @@ COPY vendor/roslyn-msbuild/LICENSE vendor/roslyn-msbuild/NOTICE /opt/vendor-lice
 COPY vendor/scip-dotnet/LICENSE vendor/scip-dotnet/NOTICE /opt/vendor-licenses/scip-dotnet/
 ENV PATH="/opt/scip-dotnet:${PATH}" GRAPHIT_SCIP_FAMILY=dotnet
 COPY --from=graphit-tools /out/ /usr/local/bin/
+# The image environment, for local runs that start without it (docs/local.md).
+RUN ["/usr/local/bin/graphit-scip-index", "--record-environment"]
 ENTRYPOINT ["/usr/local/bin/graphit-scip-index"]

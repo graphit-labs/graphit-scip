@@ -1,4 +1,5 @@
-//! Translate a host compilation database into the container's `/workspace`.
+//! Translate a host compilation database into the indexer's workspace (`/workspace` in the
+//! container).
 use regex::{Regex, RegexBuilder};
 use serde_json::value::{RawValue, to_raw_value};
 use std::{borrow::Cow, collections::BTreeMap, fmt};
@@ -7,12 +8,14 @@ use std::{borrow::Cow, collections::BTreeMap, fmt};
 pub enum FilterError {
     InvalidJson,
     InvalidRoot,
+    InvalidWorkspace,
 }
 impl fmt::Display for FilterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::InvalidJson => "compilation database must be a JSON array of objects",
             Self::InvalidRoot => "host root must be an absolute path",
+            Self::InvalidWorkspace => "workspace must be an absolute POSIX path",
         })
     }
 }
@@ -99,16 +102,22 @@ fn normalize_windows(value: &str) -> String {
         normalize(&value)
     }
 }
-/// `value` as an absolute `/workspace` path, if it lies under the host root.
-fn workspace_path(value: &str, root: &str, win: bool) -> Option<String> {
+/// Whether `value` is `workspace` or below it.
+fn within(value: &str, workspace: &str) -> bool {
+    value
+        .strip_prefix(workspace)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+/// `value` as an absolute workspace path, if it lies under the host root.
+fn workspace_path(value: &str, root: &str, win: bool, workspace: &str) -> Option<String> {
     let value_slash = if win {
         value.replace('\\', "/")
     } else {
         value.to_string()
     };
-    if value_slash == "/workspace" || value_slash.starts_with("/workspace/") {
+    if within(&value_slash, workspace) {
         let result = normalize(&value_slash);
-        return (result == "/workspace" || result.starts_with("/workspace/")).then_some(result);
+        return within(&result, workspace).then_some(result);
     }
     let (root, candidate) = if win {
         if !windows(value) {
@@ -130,7 +139,7 @@ fn workspace_path(value: &str, root: &str, win: bool) -> Option<String> {
         }
     };
     if same(root, &candidate) {
-        return Some("/workspace".into());
+        return Some(workspace.into());
     }
     // Compare path components, not byte offsets: lowercasing can expand Unicode characters.
     let roots: Vec<&str> = root.split('/').collect();
@@ -139,21 +148,29 @@ fn workspace_path(value: &str, root: &str, win: bool) -> Option<String> {
         return None;
     }
     Some(format!(
-        "/workspace/{}",
+        "{workspace}/{}",
         candidates[roots.len()..].join("/")
     ))
 }
 /// The entry's source file relative to the workspace.
-fn source_relative(command: &Command<'_>, root: &str, win: bool) -> Option<String> {
+fn source_relative(
+    command: &Command<'_>,
+    root: &str,
+    win: bool,
+    workspace: &str,
+) -> Option<String> {
     let source = command.string("file")?;
-    let mapped = workspace_path(&source, root, win).or_else(|| {
+    let mapped = workspace_path(&source, root, win, workspace).or_else(|| {
         if source.starts_with('/') || windows(&source) {
             return None;
         }
-        let base = workspace_path(&command.string("directory")?, root, win)?;
+        let base = workspace_path(&command.string("directory")?, root, win, workspace)?;
         Some(normalize(&format!("{base}/{}", source.replace('\\', "/"))))
     })?;
-    mapped.strip_prefix("/workspace/").map(str::to_string)
+    mapped
+        .strip_prefix(workspace)?
+        .strip_prefix('/')
+        .map(str::to_string)
 }
 
 /// Replaces host-root path prefixes inside free-form argument text.
@@ -161,9 +178,10 @@ struct Rewriter {
     prefixes: Vec<Regex>,
     joined_flag: Regex,
     win: bool,
+    workspace: String,
 }
 impl Rewriter {
-    fn new(root: &str, win: bool) -> Result<Self, FilterError> {
+    fn new(root: &str, win: bool, workspace: &str) -> Result<Self, FilterError> {
         let mut variants = vec![root.to_string()];
         if win {
             variants.extend([root.replace('\\', "/"), root.replace('/', "\\")]);
@@ -185,6 +203,7 @@ impl Rewriter {
             prefixes,
             joined_flag: Regex::new(r"(?:^|\s)-[A-Za-z][A-Za-z0-9_-]*$").expect("fixed regex"),
             win,
+            workspace: workspace.into(),
         })
     }
     /// `single` treats the value as one argument; otherwise it is a shell-like command line.
@@ -226,7 +245,7 @@ impl Rewriter {
                     previous_char = Some(c);
                 }
                 out.push_str(&value[cursor..m.start()]);
-                out.push_str("/workspace");
+                out.push_str(&self.workspace);
                 let suffix = &value[m.end()..end];
                 if self.win {
                     out.push_str(&suffix.replace('\\', "/"));
@@ -312,28 +331,34 @@ fn normalize_command(value: String) -> String {
     output
 }
 
-/// Translate every entry's paths under `root` into `/workspace`; other paths are kept.
+/// Translate every entry's paths under `root` into `workspace` (an absolute POSIX path,
+/// `/workspace` in the container); other paths are kept.
 pub fn transform<'a>(
     mut commands: Vec<Command<'a>>,
     root: &str,
+    workspace: &str,
 ) -> Result<Vec<Command<'a>>, FilterError> {
     let win = windows(root);
     if !win && !root.starts_with('/') {
         return Err(FilterError::InvalidRoot);
     }
-    let rewrite = Rewriter::new(root, win)?;
+    let workspace = workspace.trim_end_matches('/');
+    if !workspace.starts_with('/') {
+        return Err(FilterError::InvalidWorkspace);
+    }
+    let rewrite = Rewriter::new(root, win, workspace)?;
     for command in &mut commands {
-        let source = source_relative(command, root, win);
+        let source = source_relative(command, root, win, workspace);
         let file = command.string("file");
         for key in ["directory", "file"] {
             if key == "file"
                 && let Some(source) = &source
             {
-                command.set_string(key, &format!("/workspace/{source}"));
+                command.set_string(key, &format!("{workspace}/{source}"));
                 continue;
             }
             if let Some(value) = command.string(key) {
-                let value = workspace_path(&value, root, win)
+                let value = workspace_path(&value, root, win, workspace)
                     .unwrap_or_else(|| rewrite.rewrite(&value, true));
                 command.set_string(key, &value);
             }

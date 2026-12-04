@@ -12,4 +12,6 @@ RUN rustup component add rust-analyzer rust-src
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libopenblas-pthread-dev libgfortran-12-dev && rm -rf /var/lib/apt/lists/*
 ENV GRAPHIT_SCIP_FAMILY=rust
 COPY --from=graphit-tools /out/ /usr/local/bin/
+# The image environment, for local runs that start without it (docs/local.md).
+RUN ["/usr/local/bin/graphit-scip-index", "--record-environment"]
 ENTRYPOINT ["/usr/local/bin/graphit-scip-index"]

@@ -12,4 +12,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends util-linux ca-c
 RUN curl -fsSL https://github.com/scip-code/scip-java/releases/download/v0.13.1/scip-java-v0.13.1 -o /usr/local/bin/scip-java && chmod +x /usr/local/bin/scip-java
 ENV GRAPHIT_SCIP_FAMILY=java
 COPY --from=graphit-tools /out/ /usr/local/bin/
+# The image environment, for local runs that start without it (docs/local.md).
+RUN ["/usr/local/bin/graphit-scip-index", "--record-environment"]
 ENTRYPOINT ["/usr/local/bin/graphit-scip-index"]

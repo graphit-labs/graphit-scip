@@ -15,4 +15,6 @@ RUN curl -fsSL https://registry.npmjs.org/@sourcegraph/scip-python/-/scip-python
     && rm /tmp/scip-python.tgz
 ENV GRAPHIT_SCIP_FAMILY=python
 COPY --from=graphit-tools /out/ /usr/local/bin/
+# The image environment, for local runs that start without it (docs/local.md).
+RUN ["/usr/local/bin/graphit-scip-index", "--record-environment"]
 ENTRYPOINT ["/usr/local/bin/graphit-scip-index"]

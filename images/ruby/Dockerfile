@@ -12,4 +12,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends util-linux ca-c
 RUN gem install scip-ruby -v 0.4.8 --no-document && gem install bundler --no-document
 ENV GRAPHIT_SCIP_FAMILY=ruby
 COPY --from=graphit-tools /out/ /usr/local/bin/
+# The image environment, for local runs that start without it (docs/local.md).
+RUN ["/usr/local/bin/graphit-scip-index", "--record-environment"]
 ENTRYPOINT ["/usr/local/bin/graphit-scip-index"]

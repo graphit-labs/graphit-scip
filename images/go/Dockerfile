@@ -12,4 +12,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends util-linux ca-c
 RUN go install github.com/scip-code/scip-go/cmd/scip-go@v0.2.7 && cp /go/bin/scip-go /usr/local/bin/scip-go
 ENV GRAPHIT_SCIP_FAMILY=go
 COPY --from=graphit-tools /out/ /usr/local/bin/
+# The image environment, for local runs that start without it (docs/local.md).
+RUN ["/usr/local/bin/graphit-scip-index", "--record-environment"]
 ENTRYPOINT ["/usr/local/bin/graphit-scip-index"]

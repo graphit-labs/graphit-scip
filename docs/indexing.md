@@ -5,6 +5,10 @@ user. It removes any old `/output/index.scip`, runs the steps below for
 `GRAPHIT_SCIP_FAMILY`, checks that the indexer wrote a nonempty index, and
 fills in the index's position encoding.
 
+The paths below are the container's; a local run gives each directory by
+variable instead ([local.md](local.md)) and copies the source into its
+workspace rather than overlaying it.
+
 The project itself is mounted read-only at `/source`; `/workspace` is an
 overlay on top of it, so whatever an indexer or build tool writes into the
 project (build directories, lockfiles, an inferred `tsconfig.json`) stays in

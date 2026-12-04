@@ -133,6 +133,61 @@ impl Fixture<'_> {
     }
 }
 
+impl Fixture<'_> {
+    /// The local invocation a `graphit` daemon makes: no privileges, no overlay, a cleared
+    /// environment (the image's own comes from its record) and directories given by variables,
+    /// with the source copied into a tmpfs workspace.
+    fn local(&self) -> Result<(), String> {
+        let (uid, gid) = super::fixture_identity(self.source)?;
+        let mut command = Command::new("docker");
+        command.args([
+            "run",
+            "--rm",
+            "--platform",
+            "linux/amd64",
+            "--user",
+            &format!("{uid}:{gid}"),
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--tmpfs",
+            "/state/workspace:rw,exec,nosuid,nodev,size=2g,mode=1777",
+        ]);
+        for (path, target, readonly) in [
+            (self.source, "/src", ",readonly"),
+            (self.cache, "/state/cache", ""),
+            (self.project, "/state/project", ""),
+            (self.output, "/state/output", ""),
+        ] {
+            command.arg("--mount").arg(format!(
+                "type=bind,src={},dst={target}{readonly}",
+                path.display()
+            ));
+        }
+        let status = command
+            .args(["--entrypoint", "/usr/bin/env", self.image, "-i"])
+            .args([
+                "PATH=/usr/bin:/bin",
+                "GRAPHIT_SCIP_WORKSPACE=copy",
+                "GRAPHIT_SCIP_SOURCE_DIR=/src",
+                "GRAPHIT_SCIP_WORKSPACE_DIR=/state/workspace",
+                "GRAPHIT_SCIP_CACHE_DIR=/state/cache",
+                "GRAPHIT_SCIP_PROJECT_DIR=/state/project",
+                "GRAPHIT_SCIP_OUTPUT_DIR=/state/output",
+                "GRAPHIT_SCIP_TIMEOUT_MS=240000",
+                "DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE=true",
+                "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1",
+                "/usr/local/bin/graphit-scip-index",
+            ])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("{} local run: {status}", self.family))
+        }
+    }
+}
+
 fn index_check(index: &Path, expected: &str) -> Result<(), String> {
     if fs::metadata(index).map_err(|e| e.to_string())?.len() == 0 {
         return Err("empty SCIP index".into());
@@ -260,8 +315,14 @@ fn smoke(image: &str, family: &str, corpus: Option<(&str, &str)>) -> Result<(), 
             return Err("deadline left stale index".into());
         }
     }
+    let _ = fs::remove_file(&index);
+    fixture.local()?;
+    index_check(&index, expected)?;
+    if tree(&source)? != original {
+        return Err("the local run changed the source".into());
+    }
     println!(
-        "{family} {}: cold and warm indexing passed",
+        "{family} {}: cold, warm and unprivileged local indexing passed",
         corpus.map_or("smoke", |(name, _)| name)
     );
     Ok(())

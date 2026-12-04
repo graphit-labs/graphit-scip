@@ -1,5 +1,5 @@
-//! `filter-clang-compdb INPUT OUTPUT`: translate a host compilation database into
-//! /workspace paths using `GRAPHIT_SCIP_HOST_ROOT`.
+//! `filter-clang-compdb INPUT OUTPUT`: translate a host compilation database's paths under
+//! `GRAPHIT_SCIP_HOST_ROOT` into `GRAPHIT_SCIP_WORKSPACE_DIR` (default `/workspace`).
 use graphit_scip_tools::compdb;
 use std::{ffi::OsString, path::PathBuf};
 
@@ -14,7 +14,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
         .map_err(|_| "GRAPHIT_SCIP_HOST_ROOT is required")?;
     let bytes = std::fs::read(&input).map_err(|e| format!("read {}: {e}", input.display()))?;
     let commands = compdb::parse_commands(&bytes).map_err(|e| e.to_string())?;
-    let commands = compdb::transform(commands, &root).map_err(|e| e.to_string())?;
+    let workspace = std::env::var("GRAPHIT_SCIP_WORKSPACE_DIR");
+    let workspace = workspace.as_deref().unwrap_or("/workspace");
+    let commands = compdb::transform(commands, &root, workspace).map_err(|e| e.to_string())?;
     std::fs::write(&output, compdb::serialize(&commands))
         .map_err(|e| format!("write {}: {e}", output.display()))
 }
